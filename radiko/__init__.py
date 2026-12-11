@@ -27,6 +27,12 @@ def normalize_text(text: str) -> str:
     return text
 
 
+def _episode_title(text: str) -> str:
+    # Do not remove words, long-vowel marks, subtitles or episode numbers.
+    text = unicodedata.normalize('NFKC', text).casefold()
+    return re.sub(r'[\s!！?？・･:：～〜()\[\]【】「」『』]', '', text)
+
+
 @dataclass
 class Words:
     words: list
@@ -52,6 +58,8 @@ class Program:
     found_by: str = ''
     duration: int = 0
     filepath: str = ''
+    preferred_stations: tuple[str, ...] = ()
+    recording_key: str = ''
 
 
 class Radiko:
@@ -236,6 +244,19 @@ class Radiko:
                 )
         return None
 
+    def _preferred_stations(self, pg: Program, radio: list) -> tuple[str, ...]:
+        stations = set()
+        for cf in radio:
+            preferences = cf.get('preferred_station_by_word', {})
+            if not preferences or pg.station not in cf.get('stations', []):
+                continue
+            for word, mode in self._word_match_rules(cf):
+                preferred = preferences.get(word)
+                if preferred and (self._title_matched(pg.radiko_title, [word], mode)
+                                  or self._title_matched(pg.pfm, [word], mode)):
+                    stations.add(preferred)
+        return tuple(sorted(stations))
+
     def _recording_by_title(self, pg: Program, cf: dict) -> Program | None:
         start_time = datetime.strptime(pg.start_time, '%Y%m%d%H%M%S')
         weekdays = ['月曜日', '火曜日', '水曜日', '木曜日', '金曜日', '土曜日', '日曜日']
@@ -291,16 +312,17 @@ class Radiko:
             pg = found_programs[title_key]
             logger.info(f'{pg.found_by} {title_key}')
             day_key = (pg.series_key or pg.title_key) + pg.start_time[:8]
-            grouped.setdefault(day_key, []).append(pg)
+            pg = replace(pg, preferred_stations=self._preferred_stations(pg, radio))
+            grouped.setdefault((day_key, pg.preferred_stations), []).append(pg)
 
         ret = {}
-        for day_key, pgs in grouped.items():
+        for (day_key, preferred_stations), pgs in grouped.items():
             chunks = self._split_programs_by_gap(pgs)
-            selected = max(chunks, key=lambda chunk: self._duration(chunk))
-            if len(selected) == 1:
-                ret[day_key] = selected[0]
-            else:
-                ret[day_key] = selected
+            if not preferred_stations:
+                chunks = [max(chunks, key=self._duration)]
+            for chunk in chunks:
+                key = (day_key, self._broadcast_key(chunk)) if preferred_stations else day_key
+                ret[key] = chunk[0] if len(chunk) == 1 else chunk
         return ret
 
     def _duration(self, program: Program | list[Program]) -> int:
@@ -326,6 +348,31 @@ class Radiko:
         word_key = self._match_word_key(p, word_rules)
         normalized_title = self._series_key(p.radiko_title)
         return f'{p.start_time[:8]}:{word_key if word_key else normalized_title}'
+
+    def _broadcast_key(self, program: Program | list[Program]) -> tuple:
+        parts = program if isinstance(program, list) else [program]
+        return tuple((_episode_title(p.radiko_title), p.start_time, p.end_time) for p in parts)
+
+    def _station_priority_programs(self, groups: dict) -> dict:
+        selected = {}
+        for identity, candidates in groups.items():
+            preferred = {s for p in candidates for s in self._program_start(p).preferred_stations}
+            if len(preferred) == 1:
+                station = next(iter(preferred))
+                # If the preferred feed is unavailable, keep an equivalent broadcast elsewhere.
+                candidates = [min(candidates, key=lambda p: (
+                    self._program_start(p).station != station,
+                    -self._duration(p),
+                    self._program_start(p).found_by != 'title',
+                    self._program_start(p).station,
+                ))]
+            # Conflicting preferences are not enough reason to drop a candidate.
+            for program in candidates:
+                first = self._program_start(program)
+                key = (first.station, identity)
+                first.recording_key = '@episode:' + repr(key)
+                selected[key] = program
+        return selected
 
     def _split_programs_by_gap(self, programs: list[Program]) -> list[list[Program]]:
         if not programs:
@@ -354,6 +401,7 @@ class Radiko:
             if 'words_by_mode' in cf:
                 word_rules.extend(self._word_match_rules(cf))
         programs = {}
+        preferred_groups = {}
         for station in stations:
             try:
                 xml = self._get_programs_xml(station)
@@ -369,6 +417,9 @@ class Radiko:
             progs = self._filter_programs(progs, radio)
             # 同日同番組が複数局にある場合、放送時間が長い方を採用（同じなら指定番組マッチを優先）
             for _, program in progs.items():
+                if self._program_start(program).preferred_stations:
+                    preferred_groups.setdefault(self._broadcast_key(program), []).append(program)
+                    continue
                 dedupe_key = self._dedupe_key(program, word_rules)
                 if dedupe_key in programs:
                     program1 = programs[dedupe_key]
@@ -383,6 +434,7 @@ class Radiko:
                             programs[dedupe_key] = program
                 else:
                     programs[dedupe_key] = program
+        programs.update(self._station_priority_programs(preferred_groups))
         logger.info(f'found {len(programs)} programs')
         for program in programs.values():
             if isinstance(program, list):
@@ -465,6 +517,26 @@ class Radiko:
     def _mv_file(self, program: Program, src: Path) -> Path:
         dst = self.storage_dir / program.storage_dir / program.filename
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if program.recording_key:
+            # Retained candidates can share a filename. Do not overwrite an existing recording.
+            candidate = dst
+            index = 0
+            while True:
+                try:
+                    target = candidate.open('xb')
+                    break
+                except FileExistsError:
+                    index += 1
+                    suffix = f'_{program.station}_{program.start_time}' + (f'_{index}' if index > 1 else '')
+                    candidate = dst.with_name(f'{dst.stem}{suffix}{dst.suffix}')
+            try:
+                with target, src.open('rb') as reader:
+                    shutil.copyfileobj(reader, target)
+            except BaseException:
+                candidate.unlink(missing_ok=True)
+                raise
+            src.unlink()
+            return candidate
         subprocess.run(['cp', str(src), str(dst)], check=True)
         src.unlink()
         return dst

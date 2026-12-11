@@ -2,7 +2,10 @@ import unittest
 import requests
 from pathlib import Path
 from unittest.mock import patch
+from tempfile import TemporaryDirectory
+from xml.sax.saxutils import escape
 from radiko import Radiko, Program
+from latest import Latest
 
 
 def make_radiko() -> Radiko:
@@ -257,6 +260,117 @@ class TestGetProgramsDedup(unittest.TestCase):
                 programs[key] = pg
 
         self.assertEqual(list(programs.values())[0].found_by, 'title')
+
+
+class TestWordStationPriority(unittest.TestCase):
+    def setUp(self):
+        self.r = make_radiko()
+        self.rule = {
+            'words_by_mode': {'contains': ['三四郎', '別の出演者']},
+            'stations': ['LFR', 'OBC', 'TBS'],
+            'preferred_station_by_word': {'三四郎': 'LFR'},
+        }
+
+    def plan(self, shows, *, preferred=True, extra=()):
+        xml = {}
+        for station, rows in shows.items():
+            progs = ''.join(
+                f'<prog ft="{start}" to="{end}"><title>{escape(title)}</title>'
+                f'<pfm>{escape(pfm)}</pfm><img/></prog>'
+                for title, start, end, pfm in rows
+            )
+            xml[station] = f'<radiko><station id="{station}">{progs}</station></radiko>'
+        rule = dict(self.rule)
+        if not preferred:
+            rule.pop('preferred_station_by_word')
+        with patch.object(self.r, '_get_programs_xml', side_effect=lambda s: xml.get(s, '<radiko/>')):
+            return list(self.r.get_programs([rule, *extra]).values())
+
+    def show(self, title='三四郎の番組', start='20270101000000', end='20270101043000', pfm='三四郎'):
+        return (title, start, end, pfm)
+
+    def test_preferred_station_wins_only_for_equivalent_broadcast(self):
+        candidates = self.plan({'OBC': [self.show('三四郎の番組！ 第１回')],
+                                'LFR': [self.show('三四郎の番組!第1回')]})
+        self.assertEqual([p.station for p in candidates], ['LFR'])
+
+    def test_different_names_or_airtimes_are_not_dropped(self):
+        candidates = self.plan({'LFR': [self.show()], 'OBC': [self.show('新春の別番組')],
+                                'TBS': [self.show(end='20270101040000')]})
+        self.assertEqual({p.station for p in candidates}, {'LFR', 'OBC', 'TBS'})
+
+    def test_distinct_episodes_of_same_title_on_same_station_are_retained(self):
+        candidates = self.plan({'LFR': [self.show(), self.show(start='20270101150000', end='20270101160000')]})
+        self.assertEqual({p.start_time for p in candidates}, {'20270101000000', '20270101150000'})
+
+    def test_split_and_continuous_broadcasts_are_not_collapsed(self):
+        candidates = self.plan({'LFR': [self.show(end='20270101020000'),
+                                        self.show(start='20270101020000')],
+                                'OBC': [self.show()]})
+        parts = next(p for p in candidates if isinstance(p, list))
+        self.assertEqual([p.station for p in parts], ['LFR', 'LFR'])
+        self.assertEqual(next(p.station for p in candidates if isinstance(p, Program)), 'OBC')
+
+    def test_identical_split_broadcast_prefers_lfr(self):
+        rows = [self.show(end='20270101020000'), self.show(start='20270101020000')]
+        candidates = self.plan({'LFR': rows, 'OBC': rows})
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual([p.station for p in candidates[0]], ['LFR', 'LFR'])
+
+    def test_absent_preference_does_not_drop_other_broadcasts(self):
+        candidates = self.plan({'OBC': [self.show()], 'TBS': [self.show('別番組')]})
+        self.assertEqual({p.station for p in candidates}, {'OBC', 'TBS'})
+
+    def test_preferred_station_fetch_failure_leaves_other_station(self):
+        radio = [self.rule]
+        xml = ('<radiko><station id="OBC"><prog ft="20270101000000" to="20270101043000">'
+               '<title>三四郎の番組</title><pfm>三四郎</pfm></prog></station></radiko>')
+        def fetch(station):
+            if station == 'LFR':
+                raise requests.exceptions.Timeout('test timeout')
+            return xml if station == 'OBC' else '<radiko/>'
+        with patch.object(self.r, '_get_programs_xml', side_effect=fetch):
+            candidates = list(self.r.get_programs(radio).values())
+        self.assertEqual([p.station for p in candidates], ['OBC'])
+        self.assertIn('LFR', self.r.fetch_errors[0])
+
+    def test_unconfigured_word_preserves_existing_deduplication(self):
+        candidates = self.plan({
+            'LFR': [self.show('番組A', end='20270101030000', pfm='別の出演者')],
+            'OBC': [self.show('番組B', pfm='別の出演者')],
+        })
+        self.assertEqual([p.station for p in candidates], ['OBC'])
+        self.assertFalse(candidates[0].recording_key)
+
+    def test_conflicting_priority_keeps_both_stations(self):
+        self.rule['preferred_station_by_word']['別の出演者'] = 'OBC'
+        rows = [self.show(pfm='三四郎、別の出演者')]
+        candidates = self.plan({'LFR': rows, 'OBC': rows})
+        self.assertEqual({p.station for p in candidates}, {'LFR', 'OBC'})
+
+    def test_retained_candidates_have_independent_history_and_keep_both_files(self):
+        candidates = self.plan({'LFR': [self.show()], 'OBC': [self.show(end='20270101040000')]})
+        self.assertEqual(len(candidates), 2)
+        first, other = candidates
+        self.assertEqual(first.filename, other.filename)
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            history = Latest(path / 'history.yaml')
+            history.set(first)
+            history.save()
+            history = Latest(path / 'history.yaml')
+            self.assertEqual(history.get(first), first.start_time)
+            self.assertEqual(history.get(other), '')
+            self.r.storage_dir = path / 'recordings'
+            src = path / 'first.m4a'
+            src.write_bytes(b'first')
+            dst = self.r._mv_file(first, src)
+            src = path / 'second.m4a'
+            src.write_bytes(b'second')
+            second_dst = self.r._mv_file(other, src)
+            self.assertNotEqual(dst, second_dst)
+            self.assertEqual(dst.read_bytes(), b'first')
+            self.assertEqual(second_dst.read_bytes(), b'second')
 
 
 class TestGetProgramsErrorHandling(unittest.TestCase):

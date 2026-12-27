@@ -4,6 +4,22 @@
 
 形式:
 
+## 2026-12-27 段階4: MCP サーバー
+
+- やったこと:
+  - `mcp_server.py`: stdio の MCP サーバー。HTTP API のクライアントで状態は持たない（`RADIKO_SERVICE_URL`、必要なら `API_TOKEN`）。起動は `python -m radiko_service.mcp_server`。
+  - ツールは PLAN の10個: search_programs / dry_run_rule / list_rules / add_rule / update_rule / remove_rule / list_upcoming / cancel_reservation / recording_history / recommendations。
+    - dry_run_rule は追加・部分変更・削除の3通り。update_rule / remove_rule は `keep`（予約 id のリストか "all"）で「予約は残すがルールは変える」を選べる。
+    - add_rule / update_rule はそのルールの予約予定を返す（次回録音日時の報告用）。参照を切って写しで録る予約はそのルールの予約に数えない。
+    - サーバーの instructions に「確定前に dry-run を見せる」「確定後に予約予定を報告する」と条件木の書き方を入れた。
+    - 検証エラー（不正な正規表現など）はツールエラーとして理由つきで返す。
+  - SDK は mcp 2.x（FastMCP は MCPServer に改名済み）。依存を `mcp>=2.4,<3` にした。
+- テスト結果:
+  - `uv run pytest -q tests_service` → `55 passed`（MCP: ツール一覧が PLAN と一致、検索 → dry-run → 追加 → 部分変更（1件残す）→ 予約予定 → 取消 → 削除、不正な条件がエラーになる）
+  - 実プロセス確認（手動）: 実データで起動したサービスに対し、MCP クライアント（stdio）から MCP サーバーを起動。10ツールの一覧、`search_programs('爆笑問題')`、TBS「爆笑問題カーボーイ」ルールの dry-run（12/30 の回が採用、保存先付き）、不正な正規表現で is_error=True と理由が返ることを確認。
+  - Muse など実際の AI エージェントからの接続は未確認。
+- 残件: QUESTIONS「MCP に『この回だけ』予約のツールがない」。
+
 ## 2026-12-27 段階3: Web UI
 
 - やったこと:

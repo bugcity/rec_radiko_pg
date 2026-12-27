@@ -23,3 +23,10 @@
 - 背景: 現行版は新しいルールで last_record_at が空だと、番組表にある過去1週間分を録音する。発展版のコアはルールの `active_from`（これより前に始まる放送は予約しない）で両方を表せる。空なら過去分も予約する。
 - 現状: コアは `active_from` 空 = 過去分も含む。Web UI / MCP の既定は「過去分は含めない（active_from = 追加時刻）」にし、dry-run で過去分を示したうえで選べるようにする予定。移行スクリプトは現行の last_record_at から active_from を決める予定。
 - 回答: （未回答）
+
+## 2026-12-27 MCP に「この回だけ」予約のツールがない
+
+- 質問: MCP ツールに「この回だけ」予約（reserve_once）を追加してよいか。
+- 背景: 決定事項の MCP ツール一覧（search_programs / dry_run_rule / list_rules / add_rule / update_rule / remove_rule / list_upcoming / cancel_reservation / recording_history / recommendations）には単発予約がない。一方 PLAN のレコメンドは「了承したら単発予約かルール追加に進む」とあり、MCP 経由では単発予約ができない。コアと HTTP API（`POST /api/reservations/once`）には実装済みで、Web UI からは使える。
+- 現状: 決定どおり10ツールで止めている。skill では、単発予約は Web UI で行うよう案内している。追加するならツール1つ（station/start/end と任意の template）で済む。
+- 回答: （未回答）

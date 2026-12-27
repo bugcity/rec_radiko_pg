@@ -1,0 +1,158 @@
+"""MCP サーバー（stdio）。コアサービスの HTTP API のクライアントで、状態は持たない。
+
+起動: python -m radiko_service.mcp_server
+環境変数:
+  RADIKO_SERVICE_URL  サービスの URL（既定 http://127.0.0.1:8765）
+  API_TOKEN           サービスに api_token を設定している場合
+手順書は skills/rec-radiko/SKILL.md。
+"""
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import httpx
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+INSTRUCTIONS = """radiko 録音サービスの操作。
+ルールを追加・変更・削除する前に必ず dry_run_rule で結果を利用者に見せ、了承を得てから確定する。
+確定後は list_upcoming で次回録音日時を報告する。
+条件木: 葉 {"field","op","value"}、節 {"and":[...]} / {"or":[...]} / {"not":{...}}。
+field: title(番組名) pfm(出演者) desc(説明文) station(局コード) weekday(月..日) time("HH:MM-HH:MM")
+op: exact / contains / prefix / regex（regex 以外は全角半角・空白・記号の差を無視）。
+時刻は YYYYMMDDHHMMSS（日本時間）。"""
+
+
+class Api:
+    def __init__(self, client: httpx.Client):
+        self.c = client
+
+    def __call__(self, method: str, path: str, **kw) -> Any:
+        r = self.c.request(method, path, **kw)
+        if r.status_code >= 400:
+            try:
+                detail = r.json().get('detail')
+            except ValueError:
+                detail = r.text
+            raise ToolError(f'{r.status_code}: {detail}')
+        return r.json()
+
+
+def default_client() -> httpx.Client:
+    headers = {}
+    if os.environ.get('API_TOKEN'):
+        headers['Authorization'] = f'Bearer {os.environ["API_TOKEN"]}'
+    return httpx.Client(base_url=os.environ.get('RADIKO_SERVICE_URL', 'http://127.0.0.1:8765'),
+                        headers=headers, timeout=120)
+
+
+def _brief_program(p: dict) -> dict:
+    r = p.get('reservation')
+    return {k: p[k] for k in ('station', 'start', 'end', 'title', 'pfm', 'weekday', 'genre', 'recordable')} | {
+        'desc': (p.get('desc') or '')[:200],
+        'reservation': {'state': r['state'], 'rule': r.get('adopted_rule_name')} if r else None}
+
+
+def build(client: httpx.Client | None = None) -> MCPServer:
+    api = Api(client or default_client())
+    mcp = MCPServer('rec-radiko', instructions=INSTRUCTIONS)
+
+    @mcp.tool()
+    def search_programs(query: str = '', fields: list[str] | None = None, stations: list[str] | None = None,
+                        condition: dict | None = None, limit: int = 50) -> list[dict]:
+        """番組表を検索する（タイムフリーで聴ける過去分〜radiko にある先の分）。
+        query は fields（既定: title, pfm）への部分一致。condition に条件木を渡すとそれで絞る。
+        各番組に予約状態（reservation）が付く。"""
+        res = api('POST', '/api/programs/search', json={'q': query, 'fields': fields, 'stations': stations,
+                                                        'condition': condition, 'limit': limit})
+        return [_brief_program(p) for p in res]
+
+    @mcp.tool()
+    def dry_run_rule(rule: dict | None = None, rule_id: int | None = None, remove: bool = False) -> dict:
+        """ルールを確定する前の結果を返す。確定前に必ず呼び、利用者に見せる。
+        - 追加: rule に新しいルール（name, condition 必須。template, series_key, preferred_stations, priority,
+          enabled, active_from は任意）
+        - 変更: rule_id と、rule に変える項目だけ
+        - 削除: rule_id と remove=true
+        戻り値: matches（一致した放送、status: adopted=このルールで録る / other_rule_adopted=他ルールの設定で録る /
+        station_not_selected=同じ放送回を別局で録る、output.path=保存先、concat=連結）、
+        impact（added/removed/adopted_changed）、duplicates（同じ放送回を複数局で録る競合）。"""
+        body: dict = {'replace_id': rule_id, 'remove': remove}
+        if not remove:
+            body['rule'] = rule or {}
+            body['partial'] = rule_id is not None
+        return api('POST', '/api/rules/dry-run', json=body)
+
+    @mcp.tool()
+    def list_rules() -> list[dict]:
+        """ルール一覧。条件の一行表現、予約件数、次回、最終録音日時（止まったルールの発見に使う）付き。"""
+        return api('GET', '/api/rules')
+
+    @mcp.tool()
+    def add_rule(rule: dict) -> dict:
+        """ルールを追加して確定する（先に dry_run_rule で利用者の了承を得ること）。
+        active_from を省略すると放送済み（タイムフリー期間内）の回も録る。今後の回だけなら現在時刻を入れる。
+        戻り値は追加したルールと、そのルールの予約予定。"""
+        created = api('POST', '/api/rules', json={'rule': rule})
+        return {'rule': created, 'upcoming': _upcoming_for(created['id'])}
+
+    @mcp.tool()
+    def update_rule(rule_id: int, changes: dict, keep: list[int] | str | None = None) -> dict:
+        """ルールを変更して確定する（先に dry_run_rule で利用者の了承を得ること）。changes は変える項目だけ。
+        keep: 変更で消える予約のうち残すもの（予約 id のリスト、または "all"）。残した予約には変更前のルールが記録される。"""
+        updated = api('PUT', f'/api/rules/{rule_id}', json={'rule': changes, 'keep': keep})
+        return {'rule': updated, 'upcoming': _upcoming_for(rule_id)}
+
+    @mcp.tool()
+    def remove_rule(rule_id: int, keep: list[int] | str | None = None) -> dict:
+        """ルールを削除する（先に dry_run_rule(remove=true) で利用者の了承を得ること）。
+        keep: 消える予約のうち残すもの（予約 id のリスト、または "all"）。"""
+        k = 'all' if keep == 'all' else ','.join(str(i) for i in (keep or []))
+        return api('DELETE', f'/api/rules/{rule_id}', params={'keep': k})
+
+    def _upcoming_for(rule_id: int) -> list[dict]:
+        # 写しで録る予約（参照を切ったもの）はそのルールの予約ではない
+        return [_brief_job(u) for u in api('GET', '/api/upcoming') if u['rule']['id'] == rule_id and not u['detached']]
+
+    def _brief_job(u: dict) -> dict:
+        return {'reservation_ids': [p['id'] for p in u['parts']], 'station': u['station'], 'start': u['start'],
+                'end': u['end'], 'title': u['title'], 'state': u['state'], 'rule': u['rule']['name'],
+                'detached': u['detached'], 'path': u['output']['path'], 'record_at': u['record_at'],
+                'parts': len(u['parts']), 'last_error': u['last_error']}
+
+    @mcp.tool()
+    def list_upcoming(days: int | None = None, rule_id: int | None = None) -> list[dict]:
+        """予約予定（録音ジョブ単位。連結は1件）。record_at は録音を始める時刻（放送終了後）。"""
+        res = api('GET', '/api/upcoming', params={'days': days} if days else None)
+        return [_brief_job(u) for u in res if rule_id is None or (u['rule']['id'] == rule_id and not u['detached'])]
+
+    @mcp.tool()
+    def cancel_reservation(reservation_ids: list[int]) -> list[dict]:
+        """予約を取り消す（この回だけ録らない）。ルールは変わらない。連結ジョブは全枠の id を渡す。"""
+        return [api('POST', f'/api/reservations/{i}/cancel') for i in reservation_ids]
+
+    @mcp.tool()
+    def recording_history(status: str | None = None, rule_id: int | None = None, limit: int = 50) -> list[dict]:
+        """録音履歴（新しい順）。status: success / failed。失敗には理由（reason）がある。"""
+        params = {'limit': limit} | ({'status': status} if status else {}) | ({'rule_id': rule_id} if rule_id else {})
+        return api('GET', '/api/history', params=params)
+
+    @mcp.tool()
+    def recommendations(limit: int = 20) -> list[dict]:
+        """録音履歴からのおすすめ。各提案の reason と evidence（元にした録音履歴）を利用者に必ず添える。"""
+        res = api('GET', '/api/recommendations', params={'limit': limit})
+        return [{'kind': r['kind'], 'reason': r['reason'], 'evidence': r['evidence'],
+                 'program': _brief_program({**r['program'], 'reservation': None})} for r in res]
+
+    return mcp
+
+
+def main() -> None:
+    import logging
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    build().run('stdio')
+
+
+if __name__ == '__main__':
+    main()

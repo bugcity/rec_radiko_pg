@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS history (
     end TEXT NOT NULL,
     title TEXT NOT NULL,
     pfm TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
     rule_id INTEGER,
     rule_name TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
@@ -261,9 +262,10 @@ class Database:
     def add_history(self, h: dict) -> int:
         with self.tx() as c:
             cur = c.execute(
-                'INSERT INTO history (reservation_ids, station, start, end, title, pfm, rule_id, rule_name, status,'
-                ' reason, filepath, attempts, parts, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO history (reservation_ids, station, start, end, title, pfm, genre, rule_id, rule_name, status,'
+                ' reason, filepath, attempts, parts, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (json.dumps(h['reservation_ids']), h['station'], h['start'], h['end'], h['title'], h.get('pfm', ''),
+                 h.get('genre', ''),
                  h.get('rule_id'), h.get('rule_name', ''), h['status'], h.get('reason', ''), h.get('filepath', ''),
                  h.get('attempts', 0), json.dumps(h.get('parts', []), ensure_ascii=False), h['finished_at']))
             return int(cur.lastrowid)

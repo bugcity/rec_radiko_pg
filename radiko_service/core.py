@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from dataclasses import replace
@@ -15,9 +16,10 @@ from . import conditions, planner, templates
 from .config import Config
 from .db import Database
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_CANCELLED, RES_DONE, RES_FAILED,
-                     RES_OPEN_STATES, RES_RECORDING, RES_SCHEDULED, TIME_FMT, parse_time)
+                     RES_OPEN_STATES, RES_RECORDING, RES_SCHEDULED, TIME_FMT, parse_time, strip_html)
 from .notifier import Notifier
 from .radiko_api import RadikoClient, apply_replace
+from .text import series_key as make_series_key, title_key as make_title_key
 from .recorder import Recorder, RecordError
 
 logger = logging.getLogger(__name__)
@@ -386,6 +388,80 @@ class Service:
             result = self.regenerate(keep=keep_map)
             return {'removed': rule_id, **result}
 
+    def propose_rule(self, key: BroadcastKey) -> dict:
+        """番組から「毎回」ルールの下書きを作る（UI と MCP の出発点。確定前に dry-run する）。"""
+        p = self.program(key)
+        if p is None:
+            raise NotFound('番組表にない放送')
+        base = make_title_key(p.title, self.cfg.key_strip_regex).strip() or p.title
+        rule = Rule(
+            name=base,
+            condition={'and': [
+                {'field': 'station', 'op': 'exact', 'value': p.station},
+                {'field': 'title', 'op': 'prefix', 'value': base},
+                {'field': 'weekday', 'op': 'exact', 'value': p.field('weekday')},
+            ]},
+            template={'artist': p.pfm or base, 'album': base, 'title': '%Y-%m-%d',
+                      'filename': f'{base}_%Y%m%d', 'storage_dir': '{album}/%Y'},
+            series_key=base, priority=10, active_from=self.now_str())
+        return rule.to_dict()
+
+    # ================= レコメンド =================
+
+    def recommendations(self, limit: int = 30) -> list[dict]:
+        """録音履歴から、まだ予約していない番組を根拠つきで提案する。
+
+        - performer: よく録る出演者（2回以上）が出る番組。特番らしい名前なら special とする
+        - genre_new: よく録るジャンルで、番組名・説明に「新番組」とある番組
+        同じ番組（連結キーが同じ）を録ったことがあるものは、録り逃しではなく別枠の再放送などとみなして除く。
+        """
+        hist = [h for h in self.db.history(limit=100000, status='success')]
+        if not hist:
+            return []
+        perf: dict[str, list[dict]] = {}
+        genres: dict[str, list[dict]] = {}
+        recorded_series = set()
+        for h in hist:
+            recorded_series.add(make_series_key(h['title'], self.cfg.key_strip_regex))
+            for name in split_performers(h['pfm']):
+                perf.setdefault(name, []).append(h)
+            for g in [x.strip() for x in (h.get('genre') or '').split('/') if x.strip()]:
+                genres.setdefault(g, []).append(h)
+        frequent = {k: v for k, v in perf.items() if len(v) >= 2}
+        top_genres = {k: v for k, v in sorted(genres.items(), key=lambda kv: -len(kv[1]))[:3] if len(v) >= 2}
+        reserved = {r.key for r in self.db.reservations() if r.state != RES_CANCELLED}
+        now = self.now_str()
+        out: dict[BroadcastKey, dict] = {}
+
+        def evidence(rows):
+            seen, ev = set(), []
+            for h in rows:
+                if h['title'] in seen:
+                    continue
+                seen.add(h['title'])
+                ev.append({'history_id': h['id'], 'title': h['title'], 'start': h['start'], 'station': h['station']})
+            return ev[:5]
+
+        for p in self.programs('WHERE start > ?', (now,)):
+            if p.key in reserved or make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series:
+                continue
+            hits = [name for name in frequent if conditions.match_text('contains', name, p.pfm)]
+            if hits:
+                name = max(hits, key=lambda n: len(frequent[n]))
+                special = re.search(r'特番|特別番組|スペシャル|SP\b|SP$', p.title, re.IGNORECASE) is not None
+                out[p.key] = {'kind': 'special' if special else 'performer', 'program': p.to_dict(),
+                              'reason': f'出演者「{name}」を{len(frequent[name])}回録音している'
+                                        + ('（特番）' if special else ''),
+                              'evidence': evidence(frequent[name])}
+                continue
+            pg = [g for g in (x.strip() for x in p.genre.split('/')) if g in top_genres]
+            if pg and ('新番組' in p.title or '新番組' in strip_html(p.desc)):
+                out[p.key] = {'kind': 'genre_new', 'program': p.to_dict(),
+                              'reason': f'よく録るジャンル「{pg[0]}」の新番組',
+                              'evidence': evidence(top_genres[pg[0]])}
+        order = {'special': 0, 'performer': 1, 'genre_new': 2}
+        return sorted(out.values(), key=lambda x: (order[x['kind']], x['program']['start']))[:limit]
+
     # ================= 予約 =================
 
     def reserve_once(self, key: BroadcastKey, template: dict | None = None, name: str | None = None) -> dict:
@@ -550,9 +626,11 @@ class Service:
     def _history(self, job: dict, status: str, reason: str = '', filepath: str = '') -> dict:
         parts = job['parts']
         rule = job['rule']
+        prog = self.program(parts[0].key)
         return {
             'reservation_ids': [p.id for p in parts], 'station': parts[0].station,
             'start': parts[0].start, 'end': parts[-1].end, 'title': parts[0].title, 'pfm': parts[0].pfm,
+            'genre': prog.genre if prog else '',
             'rule_id': rule.id, 'rule_name': rule.name, 'status': status, 'reason': reason,
             'filepath': filepath, 'attempts': max(p.attempts for p in parts),
             'parts': [{'station': p.station, 'start': p.start, 'end': p.end, 'title': p.title} for p in parts],
@@ -658,3 +736,11 @@ class Service:
 def counts_for(rule_id: int, db: Database) -> int:
     return db.q("SELECT COUNT(*) AS n FROM reservation_rules rr JOIN reservations r ON r.id = rr.reservation_id"
                 " WHERE rr.rule_id = ? AND r.state = 'scheduled'", (rule_id,))[0]['n']
+
+
+_PERF_SPLIT = re.compile(r'[、,，/／（）()「」\n]')
+
+
+def split_performers(pfm: str) -> list[str]:
+    """出演者欄を名前に分ける。'・' と空白は名前の一部（例: リリー・フランキー）なので区切らない。"""
+    return [x.strip() for x in _PERF_SPLIT.split(pfm or '') if len(x.strip()) >= 2]

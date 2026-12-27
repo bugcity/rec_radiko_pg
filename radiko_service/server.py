@@ -1,0 +1,218 @@
+"""HTTP API と Web UI。Web UI と MCP サーバーはこの API のクライアント。
+
+公開範囲は LAN 内のみ。server.allow_networks に入らない送信元は 403 にする。
+server.api_token を設定すると API に `Authorization: Bearer <token>` が必要になる。
+"""
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import logging
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import config as config_mod
+from .core import Invalid, NotFound, Service
+from .db import Database
+from .models import strip_html
+from .scheduler import Scheduler
+
+logger = logging.getLogger(__name__)
+WEB_DIR = Path(__file__).resolve().parent / 'web'
+
+
+def _key(station: str, start: str, end: str):
+    return (station, start, end)
+
+
+def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
+    scheduler = Scheduler(svc)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if run_scheduler:
+            scheduler.start()
+        yield
+        if run_scheduler:
+            scheduler.stop()
+
+    app = FastAPI(title='rec_radiko_pg service', lifespan=lifespan)
+    networks = [ipaddress.ip_network(n) for n in svc.cfg.server.allow_networks]
+    token = svc.cfg.server.api_token
+
+    @app.middleware('http')
+    async def lan_only(request: Request, call_next):
+        host = request.client.host if request.client else ''
+        try:
+            ip = ipaddress.ip_address(host)
+            allowed = any(ip in n for n in networks)
+        except ValueError:
+            allowed = host == 'testclient'   # TestClient
+        if not allowed:
+            return JSONResponse({'detail': 'LAN 内からのみ利用できる'}, status_code=403)
+        if token and request.url.path.startswith('/api/') and request.url.path != '/api/auth':
+            given = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
+            if not hmac.compare_digest(given, token):
+                return JSONResponse({'detail': 'token が必要'}, status_code=401)
+        return await call_next(request)
+
+    @app.exception_handler(NotFound)
+    async def _nf(request, exc):
+        return JSONResponse({'detail': str(exc)}, status_code=404)
+
+    @app.exception_handler(Invalid)
+    async def _inv(request, exc):
+        return JSONResponse({'detail': str(exc)}, status_code=400)
+
+    # ---- 番組表 ----
+    @app.get('/api/auth')
+    def auth():
+        return {'token_required': bool(token)}
+
+    @app.get('/api/meta')
+    def meta():
+        return {'favorites': svc.cfg.favorites, 'now': svc.now_str(),
+                'timefree_days': svc.cfg.recording.timefree_days,
+                'fields': ['title', 'pfm', 'desc', 'station', 'weekday', 'time'],
+                'ops': ['exact', 'contains', 'prefix', 'regex'],
+                'weekdays': ['月', '火', '水', '木', '金', '土', '日']}
+
+    @app.get('/api/stations')
+    def stations():
+        fav = set(svc.cfg.favorites)
+        return [{**s, 'favorite': s['id'] in fav} for s in svc.db.stations()]
+
+    @app.get('/api/guide')
+    def guide(station: str, date: str):
+        return svc.guide(station, date)
+
+    @app.get('/api/programs/search')
+    def search(q: str = '', fields: str = 'title,pfm', stations: str = '', limit: int = 200):
+        return svc.search(q, [f for f in fields.split(',') if f], [s for s in stations.split(',') if s] or None,
+                          limit=limit)
+
+    @app.post('/api/programs/search')
+    def search_condition(body: dict = Body(...)):
+        return svc.search(body.get('q', ''), body.get('fields'), body.get('stations'), body.get('condition'),
+                          body.get('limit', 200))
+
+    @app.get('/api/program')
+    def program(station: str, start: str, end: str):
+        p = svc.program(_key(station, start, end))
+        if p is None:
+            raise NotFound('番組表にない放送')
+        d = svc._with_reservation([p])[0]
+        d['desc_text'] = strip_html(p.desc)
+        d['info_text'] = strip_html(p.info)
+        st = {s['id']: s for s in svc.db.stations()}.get(p.station, {})
+        d['station_name'] = st.get('name', p.station)
+        return d
+
+    # ---- ルール ----
+    @app.get('/api/rules')
+    def rules():
+        return svc.list_rules()
+
+    @app.get('/api/rules/{rule_id}')
+    def rule(rule_id: int):
+        return svc.get_rule(rule_id).to_dict()
+
+    @app.post('/api/rules/propose')
+    def propose(body: dict = Body(...)):
+        return svc.propose_rule(_key(body['station'], body['start'], body['end']))
+
+    @app.post('/api/rules/dry-run')
+    def dry_run(body: dict = Body(...)):
+        rid = body.get('replace_id')
+        remove = bool(body.get('remove'))
+        rule = None
+        if not remove:
+            base = svc.get_rule(rid) if rid is not None and body.get('partial') else None
+            rule = svc.rule_from_input(body.get('rule') or {}, base=base)
+        return svc.dry_run(rule, replace_id=rid, remove=remove)
+
+    @app.post('/api/rules')
+    def add_rule(body: dict = Body(...)):
+        return svc.add_rule(svc.rule_from_input(body.get('rule') or body))
+
+    @app.put('/api/rules/{rule_id}')
+    def update_rule(rule_id: int, body: dict = Body(...)):
+        base = svc.get_rule(rule_id)
+        rule = svc.rule_from_input(body.get('rule') or {}, base=base)
+        return svc.update_rule(rule_id, rule, keep=body.get('keep'))
+
+    @app.delete('/api/rules/{rule_id}')
+    def remove_rule(rule_id: int, keep: str = ''):
+        k: Any = 'all' if keep == 'all' else [int(x) for x in keep.split(',') if x]
+        return svc.remove_rule(rule_id, keep=k)
+
+    # ---- 予約 ----
+    @app.get('/api/upcoming')
+    def upcoming(days: int | None = None, include_cancelled: bool = False):
+        return svc.upcoming(days, include_cancelled)
+
+    @app.post('/api/reservations/once')
+    def reserve_once(body: dict = Body(...)):
+        return svc.reserve_once(_key(body['station'], body['start'], body['end']), body.get('template'),
+                                body.get('name'))
+
+    @app.post('/api/reservations/{res_id}/cancel')
+    def cancel(res_id: int):
+        return svc.cancel(res_id)
+
+    @app.post('/api/reservations/{res_id}/restore')
+    def restore(res_id: int):
+        return svc.restore(res_id)
+
+    # ---- 履歴・状態 ----
+    @app.get('/api/history')
+    def history(limit: int = Query(100, le=1000), offset: int = 0, status: str | None = None,
+                rule_id: int | None = None):
+        return svc.history(limit=limit, offset=offset, status=status, rule_id=rule_id)
+
+    @app.get('/api/recommendations')
+    def recommendations(limit: int = 30):
+        return svc.recommendations(limit)
+
+    @app.get('/api/health')
+    def health():
+        return svc.health()
+
+    fetch_thread: dict[str, threading.Thread | None] = {'t': None}
+
+    @app.post('/api/fetch')
+    def fetch(wait: bool = False):
+        """番組表をすぐ取得する。全局だと数分かかるので既定ではバックグラウンドで行う。"""
+        if wait:
+            return svc.fetch_programs()
+        t = fetch_thread['t']
+        if t is not None and t.is_alive():
+            return {'started': False, 'detail': '取得中'}
+        fetch_thread['t'] = threading.Thread(target=svc.fetch_programs, name='fetch', daemon=True)
+        fetch_thread['t'].start()
+        return {'started': True}
+
+    # ---- Web UI ----
+    if WEB_DIR.exists():
+        app.mount('/static', StaticFiles(directory=WEB_DIR), name='static')
+
+        @app.get('/')
+        def index():
+            return FileResponse(WEB_DIR / 'index.html')
+
+    return app
+
+
+def serve(cfg_path: Path) -> int:
+    import uvicorn
+    cfg = config_mod.load(cfg_path)
+    svc = Service(cfg, Database(cfg.db_path))
+    app = create_app(svc, run_scheduler=True)
+    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_level='info')
+    return 0

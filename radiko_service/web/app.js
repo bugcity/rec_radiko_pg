@@ -1,0 +1,473 @@
+'use strict';
+// Web UI。状態は持たず、表示はすべてサービスの API から取る。
+// サーバーのデータは textContent でのみ描画する（innerHTML に入れない）。
+
+const $view = document.getElementById('view');
+const $modal = document.getElementById('modal');
+const $modalBody = document.getElementById('modal-body');
+let META = null;
+let STATIONS = null;
+
+// ---------- 基本 ----------
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'value') el.value = v;
+    else if (k === 'checked') el.checked = !!v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+function fill(el, ...children) {
+  // 配列は平坦化し、null / false は描画しない
+  el.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false)
+    .map((c) => (c instanceof Node ? c : document.createTextNode(String(c)))));
+}
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add('hidden'), 4000);
+}
+
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = localStorage.getItem('api_token');
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const res = await fetch(path, { ...opts, headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  if (res.status === 401) {
+    const t = prompt('API トークンを入力');
+    if (t) { localStorage.setItem('api_token', t); return api(path, opts); }
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ? (typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)) : res.statusText);
+  return data;
+}
+
+const WD = ['日', '月', '火', '水', '木', '金', '土'];
+function dt(s) { return new Date(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8), +s.slice(8, 10), +s.slice(10, 12)); }
+function hm(s) { return s.slice(8, 10) + ':' + s.slice(10, 12); }
+function md(s) { const d = dt(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; }
+function when(s, e) { return `${md(s)} ${hm(s)}` + (e ? `-${hm(e)}` : ''); }
+function stamp(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}00`;
+}
+function stationName(id) { const s = (STATIONS || []).find((x) => x.id === id); return s ? s.name : id; }
+function badge(cls, text) { return h('span', { class: 'badge ' + cls }, text || cls); }
+const STATE_JA = { scheduled: '予約中', recording: '録音中', done: '録音済み', failed: '失敗', cancelled: '取消' };
+function params() { const q = location.hash.split('?')[1] || ''; return Object.fromEntries(new URLSearchParams(q)); }
+function go(hash) { location.hash = hash; }
+function busy(btn, fn) {
+  return async (...a) => {
+    btn.disabled = true;
+    try { await fn(...a); } catch (e) { toast('エラー: ' + e.message); } finally { btn.disabled = false; }
+  };
+}
+
+function openModal(...children) { fill($modalBody, ...children); $modal.classList.remove('hidden'); }
+function closeModal() { $modal.classList.add('hidden'); fill($modalBody, ); }
+$modal.addEventListener('click', (e) => { if (e.target === $modal) closeModal(); });
+
+// ---------- 番組 ----------
+function progCard(p) {
+  const r = p.reservation;
+  const reserved = r && ['scheduled', 'recording', 'done'].includes(r.state);
+  return h('div', { class: 'prog' + (reserved ? ' reserved' : '') + (p.end <= META.now ? ' past' : ''), onclick: () => showProgram(p) },
+    h('div', { class: 'time' }, when(p.start, p.end), ' ', stationName(p.station), r ? badge(r.state, STATE_JA[r.state]) : null),
+    h('div', { class: 't' }, p.title),
+    p.pfm ? h('div', { class: 'pfm' }, p.pfm) : null);
+}
+
+async function showProgram(p0) {
+  const p = await api(`/api/program?station=${p0.station}&start=${p0.start}&end=${p0.end}`);
+  const r = p.reservation;
+  const actions = h('div', { class: 'row' });
+  if (!r || r.state === 'cancelled') {
+    if (p.recordable) {
+      const once = h('button', { class: 'primary' }, 'この回だけ録音');
+      once.onclick = busy(once, async () => {
+        await api('/api/reservations/once', { method: 'POST', body: { station: p.station, start: p.start, end: p.end } });
+        toast('予約した'); closeModal(); render();
+      });
+      actions.append(once);
+    }
+  } else if (r.state === 'scheduled') {
+    const c = h('button', { class: 'danger' }, 'この回の予約を取り消す');
+    c.onclick = busy(c, async () => { await api(`/api/reservations/${r.id}/cancel`, { method: 'POST' }); toast('取り消した'); closeModal(); render(); });
+    actions.append(c);
+  }
+  actions.append(h('button', { onclick: () => { closeModal(); go(`#/rules/new?station=${p.station}&start=${p.start}&end=${p.end}`); } }, '毎回録音（ルールを作る）'));
+  actions.append(h('button', { onclick: closeModal }, '閉じる'));
+  openModal(
+    p.img ? h('img', { src: p.img, alt: '' }) : null,
+    h('h2', {}, p.title),
+    h('div', { class: 'muted' }, `${p.station_name}（${p.station}） ${when(p.start, p.end)}`, p.genre ? ` / ${p.genre}` : ''),
+    r ? h('div', { class: 'row' }, badge(r.state, STATE_JA[r.state]), r.adopted_rule_name ? `ルール: ${r.adopted_rule_name}` : '', r.detached ? badge('warn', 'ルールの写しで録音') : null) : null,
+    !p.recordable ? h('div', { class: 'muted' }, 'タイムフリーの期限を過ぎているため録音できない') : null,
+    p.ts_ng ? h('div', { class: 'muted' }, '注意: radiko 上でタイムフリー不可の可能性がある番組') : null,
+    p.pfm ? h('p', {}, h('b', {}, '出演: '), p.pfm) : null,
+    h('p', { class: 'pre' }, p.desc_text),
+    p.info_text ? h('p', { class: 'pre muted' }, p.info_text) : null,
+    actions);
+}
+
+// ---------- 番組表 ----------
+function radikoDays() {
+  const now = dt(META.now);
+  const base = new Date(now); if (base.getHours() < 5) base.setDate(base.getDate() - 1);
+  const out = [];
+  for (let i = -META.timefree_days; i <= 7; i++) { const d = new Date(base); d.setDate(d.getDate() + i); out.push(stamp(d).slice(0, 8)); }
+  return { today: stamp(base).slice(0, 8), days: out };
+}
+
+async function viewGuide() {
+  const q = params();
+  const { today, days } = radikoDays();
+  const date = q.date || today;
+  const stations = (q.stations ? q.stations.split(',') : META.favorites).filter(Boolean);
+  if (!stations.length && STATIONS.length) stations.push(STATIONS[0].id);
+  const link = (o) => '#/guide?' + new URLSearchParams({ stations: stations.join(','), date, ...o }).toString();
+
+  const dateSel = h('select', { onchange: (e) => go(link({ date: e.target.value })) },
+    days.map((d) => h('option', { value: d, selected: d === date }, md(d + '000000') + (d === today ? ' 今日' : ''))));
+  const favChips = h('div', { class: 'chips' }, META.favorites.map((id) =>
+    h('span', { class: 'chip' + (stations.includes(id) ? ' on' : ''), onclick: () => {
+      const s = stations.includes(id) ? stations.filter((x) => x !== id) : [...stations, id];
+      go(link({ stations: s.join(',') }));
+    } }, stationName(id))));
+  const regions = [...new Set(STATIONS.map((s) => s.region_name))];
+  const regionSel = h('select', {}, h('option', { value: '' }, '地域から局を探す'), regions.map((r) => h('option', { value: r }, r)));
+  const stationSel = h('select', { class: 'hidden' });
+  regionSel.onchange = () => {
+    fill(stationSel, h('option', { value: '' }, '局を選ぶ'),
+      STATIONS.filter((s) => s.region_name === regionSel.value).map((s) => h('option', { value: s.id }, `${s.name}（${s.id}）`)));
+    stationSel.classList.toggle('hidden', !regionSel.value);
+  };
+  stationSel.onchange = () => { if (stationSel.value) go(link({ stations: [stationSel.value].join(',') })); };
+
+  const cols = h('div', { class: 'guide' }, stations.map((id) => h('div', { class: 'col' }, h('h3', {}, stationName(id)), h('div', { class: 'muted' }, '読み込み中…'))));
+  fill($view, h('h2', {}, '番組表'),
+    h('div', { class: 'row' }, dateSel, regionSel, stationSel, h('button', { onclick: () => go(link({ stations: META.favorites.join(',') })) }, 'お気に入りに戻す')),
+    h('div', { class: 'row' }, h('span', { class: 'muted' }, 'お気に入り:'), favChips),
+    cols);
+  await Promise.all(stations.map(async (id, i) => {
+    const progs = await api(`/api/guide?station=${id}&date=${date}`);
+    fill(cols.children[i], h('h3', {}, stationName(id)), progs.length ? progs.map(progCard) : h('div', { class: 'muted' }, '番組表がない（取得対象外か未取得）'));
+  }));
+}
+
+// ---------- 検索 ----------
+async function viewSearch() {
+  const q = params();
+  const input = h('input', { placeholder: '番組名・出演者', value: q.q || '', style: 'flex:1 1 240px' });
+  const desc = h('input', { type: 'checkbox', checked: q.desc === '1' });
+  const results = h('div', { class: 'list' });
+  const run = () => go('#/search?' + new URLSearchParams({ q: input.value, desc: desc.checked ? '1' : '0' }));
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+  fill($view, h('h2', {}, '全局横断検索'),
+    h('div', { class: 'row' }, input, h('label', {}, desc, ' 説明文も'), h('button', { class: 'primary', onclick: run }, '検索')),
+    results);
+  if (!q.q) return;
+  const fields = desc.checked ? 'title,pfm,desc' : 'title,pfm';
+  const list = await api(`/api/programs/search?q=${encodeURIComponent(q.q)}&fields=${fields}`);
+  fill(results, h('div', { class: 'muted' }, `${list.length} 件（放送前を先に表示）`), list.map(progCard));
+}
+
+// ---------- 予約予定 ----------
+async function viewUpcoming() {
+  const q = params();
+  const all = q.cancelled === '1';
+  const list = await api('/api/upcoming' + (all ? '?include_cancelled=true' : ''));
+  const items = list.map((u) => {
+    const ids = u.parts.map((p) => p.id);
+    const btn = u.state === 'cancelled'
+      ? h('button', {}, '戻す') : u.state === 'scheduled' ? h('button', { class: 'danger' }, '取り消す') : null;
+    if (btn) btn.onclick = busy(btn, async () => {
+      for (const id of ids) await api(`/api/reservations/${id}/${u.state === 'cancelled' ? 'restore' : 'cancel'}`, { method: 'POST' });
+      render();
+    });
+    return h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('b', {}, when(u.start, u.end)), stationName(u.station), badge(u.state, STATE_JA[u.state]),
+        u.detached ? badge('warn', 'ルールの写し') : null, u.parts.length > 1 ? badge('changed', `${u.parts.length}枠を連結`) : null),
+      h('div', {}, u.title),
+      h('div', { class: 'muted' }, `ルール: ${u.rule.name} / 録音: ${when(u.record_at)}以降 / 期限: ${when(u.deadline)}`),
+      h('div', { class: 'muted' }, '保存先: ', u.output.path),
+      u.parts.length > 1 ? h('ul', { class: 'muted' }, u.parts.map((p) => h('li', {}, `${hm(p.start)}-${hm(p.end)} ${p.title}`))) : null,
+      u.last_error ? h('div', { class: 'muted' }, badge('failed', `${u.attempts}回失敗`), ' ', u.last_error, u.next_attempt_at ? ` / 次回 ${when(u.next_attempt_at)}` : '') : null,
+      btn ? h('div', { class: 'row' }, btn) : null);
+  });
+  fill($view, h('h2', {}, `予約予定（${list.length}件）`),
+    h('div', { class: 'row' }, h('label', {}, h('input', { type: 'checkbox', checked: all, onchange: (e) => go('#/upcoming?cancelled=' + (e.target.checked ? '1' : '0')) }), ' 取り消したものも表示')),
+    items.length ? items : h('p', { class: 'muted' }, '予約はない'));
+}
+
+// ---------- ルール一覧 ----------
+async function viewRules() {
+  const rules = await api('/api/rules');
+  const staleDays = 14;
+  fill($view, h('h2', {}, 'ルール'), h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => go('#/rules/new') }, '新しいルール')),
+    rules.map((r) => {
+      const last = r.last_recorded_at;
+      const stale = last && (dt(META.now) - dt(last)) / 86400000 > staleDays;
+      return h('div', { class: 'card item', onclick: () => go(`#/rules/${r.id}`) },
+        h('div', { class: 'row' }, h('b', {}, r.name), r.enabled ? null : badge('cancelled', '無効'), r.priority ? badge('', `優先度 ${r.priority}`) : null),
+        h('div', { class: 'muted' }, r.description),
+        h('div', { class: 'row muted' },
+          `予約 ${r.upcoming_count}件`, r.next_start ? ` / 次回 ${when(r.next_start)}` : '',
+          ' / 最終録音 ', last ? when(last) : 'なし', stale ? badge('warn', `${staleDays}日以上録音なし`) : null));
+    }));
+}
+
+// ---------- ルール編集 ----------
+const FIELD_JA = { title: '番組名', pfm: '出演者', desc: '説明文', station: '局', weekday: '曜日', time: '時間帯(HH:MM-HH:MM)' };
+const OP_JA = { exact: '完全一致', contains: '部分一致', prefix: '前方一致', regex: '正規表現' };
+
+function treeEditor(getRoot, setRoot, onChange) {
+  // 条件木を編集する。node を直接書き換え、変更のたびに onChange。
+  const wrap = h('div');
+  const leaf = () => ({ field: 'title', op: 'contains', value: '' });
+  function nodeEl(node, replace) {
+    if (node.and || node.or) {
+      const kind = node.and ? 'and' : 'or';
+      const kids = node[kind];
+      const sel = h('select', { onchange: (e) => { const k = e.target.value; const c = node[kind]; delete node[kind]; node[k] = c; redraw(); } },
+        h('option', { value: 'and', selected: kind === 'and' }, 'すべて満たす (AND)'), h('option', { value: 'or', selected: kind === 'or' }, 'どれか満たす (OR)'));
+      return h('div', { class: 'tree ' + kind },
+        h('div', { class: 'row' }, sel,
+          h('button', { onclick: () => { kids.push(leaf()); redraw(); } }, '+条件'),
+          h('button', { onclick: () => { kids.push({ or: [leaf()] }); redraw(); } }, '+グループ'),
+          h('button', { onclick: () => { replace({ not: node }); redraw(); } }, 'NOT'),
+          replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null),
+        kids.map((c, i) => {
+          const r = (n) => { if (n === null) kids.splice(i, 1); else kids[i] = n; if (!kids.length) kids.push(leaf()); };
+          r.removable = kids.length > 1;
+          return nodeEl(c, r);
+        }));
+    }
+    if (node.not) {
+      const r = (n) => { node.not = n === null ? leaf() : n; };
+      return h('div', { class: 'tree not' },
+        h('div', { class: 'row' }, h('b', {}, 'NOT（除外）'), h('button', { onclick: () => { replace(node.not); redraw(); } }, 'NOT を外す'),
+          replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null),
+        nodeEl(node.not, r));
+    }
+    const val = node.field === 'weekday'
+      ? h('select', { onchange: (e) => { node.value = e.target.value; onChange(); } }, h('option', { value: '' }, '曜日'), META.weekdays.map((w) => h('option', { value: w, selected: node.value === w }, w)))
+      : h('input', { value: node.value, placeholder: node.field === 'station' ? '局コード (例: LFR)' : '値', oninput: (e) => { node.value = e.target.value; onChange(); } });
+    return h('div', { class: 'leaf' },
+      h('select', { onchange: (e) => { node.field = e.target.value; redraw(); } }, META.fields.map((f) => h('option', { value: f, selected: node.field === f }, FIELD_JA[f]))),
+      h('select', { onchange: (e) => { node.op = e.target.value; onChange(); } }, META.ops.map((o) => h('option', { value: o, selected: node.op === o }, OP_JA[o]))),
+      val,
+      h('button', { title: 'グループにする', onclick: () => { replace({ and: [node] }); redraw(); } }, '⊕'),
+      replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null);
+  }
+  function redraw() {
+    const rootReplace = (n) => setRoot(n === null ? leaf() : n);
+    fill(wrap, nodeEl(getRoot(), rootReplace));
+    onChange();
+  }
+  wrap.redraw = redraw;
+  return wrap;
+}
+
+async function viewRuleEdit(id) {
+  const q = params();
+  const isNew = id === 'new';
+  let rule;
+  if (!isNew) rule = await api(`/api/rules/${id}`);
+  else if (q.station) rule = await api('/api/rules/propose', { method: 'POST', body: { station: q.station, start: q.start, end: q.end } });
+  else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, enabled: true, active_from: stamp(dt(META.now)) };
+  delete rule.id; delete rule.created_at; delete rule.updated_at;
+
+  const result = h('div', {}, h('div', { class: 'muted' }, '条件を入れると一致する放送がここに出る'));
+  let timer = null;
+  let lastDry = null;
+  const json = h('textarea', { rows: 8 });
+  const changed = () => {
+    json.value = JSON.stringify(rule.condition, null, 1);
+    clearTimeout(timer);
+    timer = setTimeout(dryRun, 350);
+  };
+  const tree = treeEditor(() => rule.condition, (n) => { rule.condition = n; }, changed);
+  json.addEventListener('change', () => {
+    try { rule.condition = JSON.parse(json.value); tree.redraw(); } catch (e) { toast('JSON が不正: ' + e.message); }
+  });
+
+  const inp = (label, get, set, attrs = {}) => h('label', {}, label, h('input', { value: get() ?? '', oninput: (e) => { set(e.target.value); changed(); }, ...attrs }));
+  rule.template = rule.template || {};
+  const tmpl = (k, ph) => inp(k, () => rule.template[k], (v) => { if (v) rule.template[k] = v; else delete rule.template[k]; }, { placeholder: ph });
+  const past = h('input', { type: 'checkbox', checked: !rule.active_from, onchange: (e) => { rule.active_from = e.target.checked ? '' : (isNew ? stamp(dt(META.now)) : rule.active_from || stamp(dt(META.now))); af.value = rule.active_from; changed(); } });
+  const af = h('input', { value: rule.active_from || '', placeholder: 'YYYYMMDDHHMMSS', oninput: (e) => { rule.active_from = e.target.value; past.checked = !e.target.value; changed(); } });
+
+  async function dryRun() {
+    try {
+      lastDry = await api('/api/rules/dry-run', { method: 'POST', body: { rule, replace_id: isNew ? null : +id } });
+      renderDry(lastDry);
+    } catch (e) { fill(result, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message)); lastDry = null; }
+  }
+  function renderDry(d) {
+    const st = { adopted: '採用', other_rule_adopted: '他ルールで録音', station_not_selected: '別局で録音' };
+    const im = d.impact;
+    fill(result, 
+      h('h3', {}, '影響範囲'),
+      h('div', { class: 'row' }, badge('added', `増える ${im.added.length}`), badge('removed', `消える ${im.removed.length}`), badge('changed', `採用ルールが変わる ${im.adopted_changed.length}`)),
+      im.removed.length ? h('div', { class: 'card' }, h('b', {}, '消える予約'), im.removed.map((x) => h('div', { class: 'muted' }, `${when(x.start, x.end)} [${x.station}] ${x.title}`))) : null,
+      im.adopted_changed.length ? h('div', { class: 'card' }, h('b', {}, '採用ルールが変わる予約'), im.adopted_changed.map((x) => h('div', { class: 'muted' }, `${when(x.start, x.end)} [${x.station}] ${x.title}: ${x.adopted_before.name} → ${x.adopted_after.name}`))) : null,
+      d.duplicates.length ? h('div', { class: 'card' }, h('b', {}, '同じ放送回を複数局で録る（ルール間の競合）'), d.duplicates.map((x) => h('div', { class: 'muted' }, `${when(x.start, x.end)} ${x.title}: ` + x.stations.map((s) => `${s.station}(${s.adopted_rule})`).join(', ')))) : null,
+      h('h3', {}, `一致する放送 ${d.matches.length}件`),
+      d.matches.map((m) => h('div', { class: 'card' },
+        h('div', { class: 'row' }, h('b', {}, when(m.start, m.end)), stationName(m.station), badge(m.status, st[m.status]),
+          m.past ? badge('warn', '放送済み（タイムフリー）') : null, m.state ? badge(m.state, STATE_JA[m.state]) : null, m.ts_ng ? badge('warn', 'タイムフリー不可の可能性') : null),
+        h('div', {}, m.title, m.pfm ? h('span', { class: 'muted' }, ` / ${m.pfm}`) : null),
+        h('div', { class: 'muted' }, '一致: ', m.matched_by.join(', ') || '（NOT のみ）'),
+        m.adopted_rule && m.status !== 'adopted' ? h('div', { class: 'muted' }, `採用: ${m.adopted_rule.name}`) : null,
+        m.also_matched_by && m.also_matched_by.length ? h('div', { class: 'muted' }, '他の由来: ', m.also_matched_by.map((x) => x.name).join(', ')) : null,
+        m.output && m.concat_head !== false ? h('div', { class: 'muted' }, '保存先: ', m.output.path, ` / artist: ${m.output.artist} / album: ${m.output.album} / title: ${m.output.title}`) : null,
+        m.concat ? h('div', { class: 'muted' }, m.concat_head ? `${m.concat.length}枠を連結: ` : '前の枠と連結: ', m.concat.map((c) => `${hm(c.start)}-${hm(c.end)}`).join(', ')) : null)));
+  }
+
+  const save = h('button', { class: 'primary' }, isNew ? '確定して追加' : '確定して変更');
+  save.onclick = busy(save, async () => {
+    if (!lastDry) throw new Error('dry-run が通っていない');
+    if (isNew) {
+      await api('/api/rules', { method: 'POST', body: { rule } });
+      toast('ルールを追加した'); go('#/rules'); return;
+    }
+    const keep = await askKeep(lastDry.impact.removed);
+    if (keep === null) return;
+    await api(`/api/rules/${id}`, { method: 'PUT', body: { rule, keep } });
+    toast('ルールを変更した'); go('#/rules');
+  });
+  const del = isNew ? null : h('button', { class: 'danger' }, 'ルールを削除');
+  if (del) del.onclick = busy(del, async () => {
+    const d = await api('/api/rules/dry-run', { method: 'POST', body: { replace_id: +id, remove: true } });
+    const keep = await askKeep(d.impact.removed, true);
+    if (keep === null) return;
+    await api(`/api/rules/${id}?keep=${keep.join(',')}`, { method: 'DELETE' });
+    toast('ルールを削除した'); go('#/rules');
+  });
+
+  fill($view, 
+    h('h2', {}, isNew ? '新しいルール' : `ルールの編集: ${rule.name}`),
+    h('div', { class: 'editor' },
+      h('div', {},
+        h('div', { class: 'grid2' }, inp('名前', () => rule.name, (v) => { rule.name = v; })),
+        h('h3', {}, '条件'), tree,
+        h('details', {}, h('summary', { class: 'muted' }, '条件を JSON で編集'), json),
+        h('h3', {}, '保存先とタグ'),
+        h('div', { class: 'muted' }, 'strftime 書式と {pfm} {radiko_title} {title_key} {station} {artist} {album} {title} が使える。空欄は既定値。'),
+        h('div', { class: 'grid2' }, tmpl('artist', '{pfm}'), tmpl('album', '{title_key}'), tmpl('title', '{title_key}'), tmpl('filename', '{title_key}_%Y%m%d'), tmpl('storage_dir', '{title_key}')),
+        h('h3', {}, '詳細'),
+        h('div', { class: 'grid2' },
+          inp('連結キー (series_key)', () => rule.series_key, (v) => { rule.series_key = v; }, { placeholder: '空なら番組名から' }),
+          inp('優先局（同じ放送回が複数局にあるとき、カンマ区切り）', () => rule.preferred_stations.join(','), (v) => { rule.preferred_stations = v.split(',').map((s) => s.trim()).filter(Boolean); }),
+          inp('優先度（複数ルールが一致したとき大きい方を採用）', () => rule.priority, (v) => { rule.priority = parseInt(v || '0', 10) || 0; }, { type: 'number' }),
+          h('label', {}, '有効', h('input', { type: 'checkbox', checked: rule.enabled, onchange: (e) => { rule.enabled = e.target.checked; changed(); } })),
+          h('label', {}, h('span', {}, past, ' 放送済み（タイムフリー期間内）の回も録る')),
+          h('label', {}, 'この時刻以降に始まる放送だけ (active_from)', af)),
+        h('div', { class: 'row', style: 'margin-top:12px' }, save, del, h('button', { onclick: () => history.back() }, '戻る'))),
+      h('div', {}, h('h3', {}, 'dry-run'), result)));
+  tree.redraw();
+}
+
+function askKeep(removed, isDelete) {
+  // 由来がなくなる予約を残すか選ぶ。null なら中止。
+  return new Promise((resolve) => {
+    if (!removed.length && !isDelete) { resolve([]); return; }
+    const boxes = removed.map((x) => ({ x, cb: h('input', { type: 'checkbox' }) }));
+    openModal(
+      h('h2', {}, isDelete ? 'ルールを削除する' : 'ルールを変更する'),
+      removed.length ? h('p', {}, 'この変更で消える予約がある。残すものに印を付ける（変更前のルールを予約側に記録して残す）。') : h('p', {}, '消える予約はない。'),
+      boxes.map(({ x, cb }) => h('label', { class: 'row' }, cb, `${when(x.start, x.end)} [${x.station}] ${x.title}`)),
+      h('div', { class: 'row' },
+        h('button', { class: 'primary', onclick: () => { closeModal(); resolve(boxes.filter((b) => b.cb.checked).map((b) => b.x.reservation_id).filter(Boolean)); } }, '確定'),
+        h('button', { onclick: () => { closeModal(); resolve(null); } }, 'やめる')));
+  });
+}
+
+// ---------- おすすめ ----------
+async function viewRecommend() {
+  const list = await api('/api/recommendations');
+  const KIND = { special: '特番', performer: 'よく録る出演者', genre_new: '同ジャンルの新番組' };
+  fill($view, h('h2', {}, 'おすすめ'),
+    h('p', { class: 'muted' }, '録音履歴から、まだ予約していない番組を提案する。'),
+    list.length ? list.map((r) => {
+      const p = r.program;
+      const once = h('button', { class: 'primary' }, 'この回だけ録音');
+      once.onclick = busy(once, async () => { await api('/api/reservations/once', { method: 'POST', body: { station: p.station, start: p.start, end: p.end } }); toast('予約した'); render(); });
+      return h('div', { class: 'card' },
+        h('div', { class: 'row' }, badge('changed', KIND[r.kind]), h('b', {}, when(p.start, p.end)), stationName(p.station)),
+        h('div', { class: 'item', onclick: () => showProgram(p) }, p.title, p.pfm ? h('span', { class: 'muted' }, ` / ${p.pfm}`) : null),
+        h('div', { class: 'muted' }, '根拠: ', r.reason),
+        h('ul', { class: 'muted' }, r.evidence.map((e) => h('li', {}, `${when(e.start)} ${e.title}`))),
+        h('div', { class: 'row' }, once, h('button', { onclick: () => go(`#/rules/new?station=${p.station}&start=${p.start}&end=${p.end}`) }, '毎回録音（ルールを作る）')));
+    }) : h('p', { class: 'muted' }, '提案はない（録音履歴がたまると出る）'));
+}
+
+// ---------- 履歴 ----------
+async function viewHistory() {
+  const q = params();
+  const status = q.status || '';
+  const list = await api('/api/history?limit=200' + (status ? `&status=${status}` : ''));
+  fill($view, h('h2', {}, '録音履歴'),
+    h('div', { class: 'row' }, h('select', { onchange: (e) => go('#/history?status=' + e.target.value) },
+      h('option', { value: '', selected: !status }, 'すべて'), h('option', { value: 'success', selected: status === 'success' }, '成功'), h('option', { value: 'failed', selected: status === 'failed' }, '失敗'))),
+    list.length ? list.map((x) => h('div', { class: 'card' },
+      h('div', { class: 'row' }, badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`)),
+      h('div', {}, x.title),
+      h('div', { class: 'muted' }, `ルール: ${x.rule_name} / 完了: ${when(x.finished_at)}`),
+      x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
+      x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
+      x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null)) : h('p', { class: 'muted' }, '履歴はない'));
+}
+
+// ---------- 状態 ----------
+async function viewStatus() {
+  const s = await api('/api/health');
+  const f = s.fetch.last || {};
+  const fetchBtn = h('button', {}, '今すぐ番組表を取得');
+  fetchBtn.onclick = busy(fetchBtn, async () => { const r = await api('/api/fetch', { method: 'POST' }); toast(r.started ? '取得を始めた（局数が多いと数分かかる）' : '取得中'); });
+  const errs = Object.entries(f.errors || {});
+  fill($view, h('h2', {}, '状態'),
+    h('div', { class: 'card' }, h('h3', {}, '番組表取得 ', badge(s.fetch.ok ? 'ok' : 'ng', s.fetch.ok ? '正常' : '要確認')),
+      h('div', {}, '最終成功: ', s.fetch.last_success ? when(s.fetch.last_success) : 'なし'),
+      f.finished_at ? h('div', { class: 'muted' }, `前回: ${when(f.finished_at)} / ${f.ok}/${f.stations} 局成功`) : null,
+      errs.length ? h('ul', {}, errs.map(([k, v]) => h('li', { class: 'muted' }, `${k}: ${v}`))) : null,
+      h('div', {}, `保持している番組: ${s.programs}件`), h('div', { class: 'row' }, fetchBtn)),
+    h('div', { class: 'card' }, h('h3', {}, 'スケジューラ ', badge(s.scheduler.ok ? 'ok' : 'ng', s.scheduler.ok ? '正常' : '要確認')),
+      h('div', {}, '最終動作: ', s.scheduler.heartbeat ? when(s.scheduler.heartbeat) : 'なし'),
+      s.scheduler.last_error ? h('div', { class: 'muted' }, 'エラー: ', s.scheduler.last_error.error) : null),
+    h('div', { class: 'card' }, h('h3', {}, '予約'),
+      h('div', { class: 'row' }, Object.entries(s.reservations).map(([k, v]) => badge(k, `${STATE_JA[k]} ${v}`)))),
+    s.stale_rules.length ? h('div', { class: 'card' }, h('h3', {}, '止まっているかもしれないルール'),
+      s.stale_rules.map((r) => h('div', { class: 'item', onclick: () => go(`#/rules/${r.id}`) }, `${r.name}（最終録音 ${when(r.last_recorded_at)}、予約なし）`))) : null);
+}
+
+// ---------- ルーター ----------
+async function render() {
+  const path = location.hash.replace(/^#/, '').split('?')[0] || '/guide';
+  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', path.startsWith(a.getAttribute('href').slice(1))));
+  try {
+    META = await api('/api/meta');
+    if (!STATIONS) STATIONS = await api('/api/stations');
+    const m = path.match(/^\/rules\/(\w+)/);
+    if (m) return await viewRuleEdit(m[1]);
+    const views = { '/guide': viewGuide, '/search': viewSearch, '/upcoming': viewUpcoming, '/rules': viewRules, '/recommend': viewRecommend, '/history': viewHistory, '/status': viewStatus };
+    await (views[path] || viewGuide)();
+  } catch (e) {
+    fill($view, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message));
+  }
+}
+window.addEventListener('hashchange', render);
+render();

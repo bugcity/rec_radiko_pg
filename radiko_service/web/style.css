@@ -21,7 +21,7 @@ textarea { width:100%; font-family:ui-monospace, monospace; font-size:13px; }
 .badge.scheduled, .badge.adopted, .badge.success, .badge.ok { background:#e3f2fd; color:var(--accent); }
 .badge.done { background:#e8f5e9; color:var(--ok); }
 .badge.failed, .badge.ng, .badge.removed { background:#ffebee; color:var(--ng); }
-.badge.cancelled, .badge.station_not_selected { background:#eee; color:var(--muted); }
+.badge.cancelled, .badge.station_not_selected, .badge.bundled { background:#eee; color:var(--muted); }
 .badge.recording, .badge.other_rule_adopted, .badge.warn, .badge.changed { background:#fff3e0; color:var(--warn); }
 .badge.added { background:#e8f5e9; color:var(--ok); }
 .chips { display:flex; gap:6px; flex-wrap:wrap; }
@@ -53,3 +53,4 @@ textarea { width:100%; font-family:ui-monospace, monospace; font-size:13px; }
 @media (max-width: 800px) { .editor { grid-template-columns: 1fr; } .col { flex-basis:85vw; } main { padding:8px; } }
 table { border-collapse:collapse; width:100%; }
 td, th { border-bottom:1px solid var(--line); padding:6px; text-align:left; font-size:14px; vertical-align:top; }
+.bundled ul { margin:2px 0 0 0; padding-left:18px; }

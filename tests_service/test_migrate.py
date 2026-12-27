@@ -26,6 +26,7 @@ def test_convert_sample_radio_yaml():
         Rule.from_dict(r)
     words = rules[0]
     assert words['priority'] == 0 and words['template'] == {}
+    assert words['bundle_overlaps'] is True              # 現行の「同日・同一ワードで最長1件」の後継
     assert words['condition']['and'][0]['or'][0] == {'field': 'station', 'op': 'exact', 'value': 'LFR'}
     assert {'field': 'pfm', 'op': 'contains', 'value': '三四郎'} in words['condition']['and'][1]['or']
     audee = next(r for r in rules if r['name'] == 'AuDee CONNECT')
@@ -36,6 +37,7 @@ def test_convert_sample_radio_yaml():
     assert audee['template'] == {'artist': '狩野英孝', 'album': 'AuDee CONNECT', 'title': '%Y-%m-%d',
                                  'filename': 'AuDee_CONNECT_%Y%m%d', 'storage_dir': '{album}/%Y'}
     assert audee['priority'] == 10 and audee['series_key'] == 'AuDee CONNECT' and audee['active_from'] == NOW
+    assert 'bundle_overlaps' not in audee               # 決め打ちには付けない
     ann0 = next(r for r in rules if r['name'] == '三四郎のオールナイトニッポン0(ZERO)')
     assert len(ann0['condition']['and'][1]['or']) == 3   # radiko_title + aliases
     g = migrate.global_settings(radio)
@@ -48,6 +50,7 @@ def test_convert_preferred_station_by_word_splits_rules():
     rules, _ = migrate.convert(radio, NOW)
     assert [(r['name'], r['preferred_stations']) for r in rules] == [
         ('ワード: 千鳥', []), ('ワード: オードリー、三四郎（LFR 優先）', ['LFR'])]
+    assert all(r['bundle_overlaps'] for r in rules)
     leaves = rules[1]['condition']['and'][1]['or']
     assert {'field': 'title', 'op': 'exact', 'value': 'オードリー'} in leaves
     assert all(l['value'] != '千鳥' for l in leaves)

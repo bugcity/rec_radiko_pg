@@ -22,6 +22,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
    - 一致する放送（`matches`）の件数と、直近数件の日時・局・番組名
    - 保存先（`output.path`）とタグ（artist / album / title）
    - `status` が `other_rule_adopted`（他ルールの設定で録る）や `station_not_selected`（同じ放送回を別局で録る）のもの
+   - `status` が `bundled`（時間の重なる最長の放送に束ねた。束ね先は `bundled_into`）のもの。採用される放送の `bundled` には束ねた元が並ぶので、「この1件で〈束ねた元〉の分も録る」と伝える
    - `concat`（連結される枠）
    - `past: true`（放送済みでタイムフリーから録る回）
    - `ts_ng` が 0 でない回（radiko 上でタイムフリー不可の可能性）
@@ -61,6 +62,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
   `{"artist": "出演者名", "album": "番組名", "title": "%Y-%m-%d", "filename": "番組名_%Y%m%d", "storage_dir": "{album}/%Y"}`
 - `series_key`: 分割放送（1時台・2時台など）を1ファイルに連結したいとき、枠ごとに番組名が違うなら共通の名前を入れる。
 - `preferred_stations`: 同じ放送回が複数局（ネット局）にあるときに録る局の優先順。条件ではないので検索対象局は絞らない。
+- `bundle_overlaps`: `true` にすると、このルールの一致のうち時間が重なり同じ語（番組名・出演者・説明文の葉の値）に一致した放送を、最長の1件に束ねる（ネット局ごとに番組名の表記や枠の切り方が違う特番などの重複を防ぐ）。時間の重ならない同じ日の別の回は束ねない。広い出演者ルールで重複が多いときに勧める。決まった番組のルールには通常不要。
 - `priority`: 複数ルールが同じ放送に一致したとき大きい方の設定を使う。決まった番組のルールは 10、出演者などの広いルールは 0 を目安にする。
 - `active_from`: これより前に始まる放送は録らない（YYYYMMDDHHMMSS）。**既定は現在時刻を入れて今後の回だけにする。** 放送済みの回（タイムフリー期間内）も録りたいと言われたときだけ空にする。
 
@@ -75,7 +77,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 
 - `list_upcoming(days=7)` で一覧。`record_at` は録音を始める時刻（放送終了の数分後。タイムフリーで録る）。`last_error` があれば失敗して再試行中。
 - 「この回だけ録らない」は `cancel_reservation(reservation_ids=...)`。連結ジョブは全枠の id を渡す。ルールは変わらない。
-- 「この回だけ録る」（単発予約）は現在 MCP ツールがない。Web UI の番組詳細から「この回だけ録音」を案内する。
+- 「この回だけ録る」（単発予約）は `reserve_once(station, start, end)`。ルールは作らない。放送は search_programs で特定し、番組名・日時・局を確かめてから呼ぶ。保存先を変えたいときだけ `template` を渡す。返ってきた `upcoming` の保存先と `record_at` を報告する。
 
 ## 録音履歴と失敗
 
@@ -86,7 +88,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 
 - `recommendations()` の提案には、**必ず根拠を添える**: `reason`（例: 出演者「三四郎」を12回録音している）と `evidence`（元にした録音履歴の番組名と日付）。
 - 種類: `special`（よく録る出演者の特番） `performer`（よく録る出演者が出る番組） `genre_new`（よく録るジャンルの新番組）。
-- 了承されたら、毎回録るならルール追加の流れ（dry-run から）に進む。単発なら Web UI を案内する。
+- 了承されたら、毎回録るならルール追加の流れ（dry-run から）に進む。単発なら `reserve_once` で予約し、予約予定を報告する。
 
 ## してはいけないこと
 

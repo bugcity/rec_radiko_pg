@@ -10,6 +10,8 @@
                   保存先・タグはそのまま。series_key は連結キーへ。priority 10（現行は決め打ちがワードに優先）。
   ワード検索    → AND(局の OR, ワードごとに 番組名 OR 出演者)。演算子は words_by_mode のキー。priority 0。
   preferred_station_by_word → 条件ではなく局選択。優先局が同じワードごとにルールを分け、preferred_stations に入れる。
+                  ワードルールには bundle_overlaps を付ける（現行の「同日・同一ワードで最長1件」の後継。
+                  時間が重なり同じワードに一致した放送だけを最長の1件に束ねる）。
   key_strip_regex / replace → サービスの設定（service.yaml の key_strip_regex / title_replace）。変換結果に表示する。
   active_from   → 既定は変換時刻（今後の放送だけ）。--last-record-at を渡すと、決め打ちルールは
                   last_record_at.yaml の最終録音より後から。
@@ -87,7 +89,8 @@ def convert(radio: list[dict], now: str, last_record_at: dict | None = None) -> 
                 if pref:
                     name += f'（{pref[0]} 優先）'
                 rules.append({'name': name, 'condition': _and([st_cond, _or(leaves)]), 'template': {},
-                              'series_key': '', 'preferred_stations': pref, 'priority': 0, 'active_from': now})
+                              'series_key': '', 'preferred_stations': pref, 'priority': 0,
+                              'bundle_overlaps': True, 'active_from': now})
             continue
         if 'station' not in cf:
             notes.append(f'#{i}: words_by_mode も station もないので移さない')

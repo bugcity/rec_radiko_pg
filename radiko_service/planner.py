@@ -7,6 +7,14 @@
 - 局選択: 1つのルールの一致の中に、同じ放送回（表記差を除いた番組名・開始・終了が同じ）が
   複数局にあれば1局だけ残す。順位は preferred_stations の順、なければ局コード順。
   条件ではなく一致の後に行う選択なので、検索対象局は絞らない。
+- 束ね（ルール属性 bundle_overlaps）: 局選択の後、同じルールの一致のうち、時間が重なり、
+  一致した語（番組名・出演者・説明文の葉の値）を共有する放送を、最長の1件に束ねる。
+  優先局（preferred_stations）の順、同じなら長い順（同じなら局コード・開始順）に見て、
+  先に代表になった放送と重なるものをその代表に束ねる。
+  代表だけが重なる相手になるので、束ねた元はすべて代表と時間が重なる。
+  現行版の「同日・同一ワードで最長1件」の後継。時間の重ならない同日の別の回は束ねない。
+- 束ねた元: 局選択と束ねで代表に寄せた放送。予約側に記録して表示する（bundled）。
+  ほかのルールや「この回だけ」で予約されている放送は、束ねた元に数えない。
 - 由来: 予約に一致したルールすべて（参照）。由来があるうちは参照で持つ。
 - 写し: 由来のない予約は、予約側に持つルールの写し（snapshot）で録音する。
   「この回だけ」の予約と、ルール変更で参照を切って残した予約がこれにあたる。
@@ -26,7 +34,7 @@ from . import conditions
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_OPEN_STATES, RES_SCHEDULED,
                      TIME_FMT, parse_time)
 from .templates import render
-from .text import episode_title, series_key as make_series_key, title_key as make_title_key
+from .text import episode_title, normalize, series_key as make_series_key, title_key as make_title_key
 
 
 @dataclass
@@ -52,6 +60,7 @@ class Entry:
     rule_ids: list[int] = field(default_factory=list)
     snapshot: dict | None = None
     adopted: Rule | None = None
+    bundled: list[dict] = field(default_factory=list)   # 束ねた元（bundled_dict）
 
     @property
     def adopted_rule_id(self) -> int | None:
@@ -73,22 +82,81 @@ def episode_key(p: Program) -> tuple:
     return (episode_title(p.title), p.start, p.end)
 
 
-def rule_matches(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Program]:
-    """ルールが予約する放送（局選択の後）。"""
+def rule_hits(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Program]:
+    """ルールの条件に一致する放送（局選択・束ねの前）。"""
     if not rule.enabled:
         return []
-    hits = [p for p in programs
+    return [p for p in programs
             if (not rule.active_from or p.start >= rule.active_from)
             and s.deadline(p.start) > now
             and conditions.evaluate(rule.condition, p.field)]
+
+
+BUNDLE_SAME_EPISODE = 'same_episode'   # 同じ放送回が複数局にある（局選択）
+BUNDLE_OVERLAP = 'overlap'             # 時間が重なり、同じ語に一致した（bundle_overlaps）
+
+
+@dataclass
+class Selected:
+    """ルールが予約する放送と、それに束ねた放送（reason つき）。"""
+    program: Program
+    bundled: list[tuple[Program, str]] = field(default_factory=list)
+
+
+def match_words(rule: Rule, p: Program) -> set[str]:
+    """束ねの判定に使う、一致した語（番組名・出演者・説明文の葉の値）。"""
+    return {leaf['value'] if leaf['op'] == 'regex' else normalize(leaf['value'])
+            for leaf in conditions.matched_leaves(rule.condition, p.field)
+            if leaf['field'] in ('title', 'pfm', 'desc')}
+
+
+def overlaps(a: Program, b: Program) -> bool:
+    return a.start < b.end and b.start < a.end
+
+
+def rule_selection(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Selected]:
+    """ルールが予約する放送（局選択・束ねの後）と、束ねた元。開始順。"""
     rank = {st: i for i, st in enumerate(rule.preferred_stations)}
-    best: dict[tuple, Program] = {}
-    for p in hits:
+
+    def station_order(p: Program) -> tuple:
+        return (rank.get(p.station, len(rank)), p.station)
+
+    best: dict[tuple, Selected] = {}
+    for p in rule_hits(rule, programs, now, s):
         k = episode_key(p)
         cur = best.get(k)
-        if cur is None or (rank.get(p.station, len(rank)), p.station) < (rank.get(cur.station, len(rank)), cur.station):
-            best[k] = p
-    return sorted(best.values(), key=lambda p: (p.start, p.station))
+        if cur is None:
+            best[k] = Selected(p)
+        elif station_order(p) < station_order(cur.program):
+            best[k] = Selected(p, cur.bundled + [(cur.program, BUNDLE_SAME_EPISODE)])
+        else:
+            cur.bundled.append((p, BUNDLE_SAME_EPISODE))
+    selected = list(best.values())
+    if rule.bundle_overlaps:
+        words = {id(x): match_words(rule, x.program) for x in selected}
+        selected.sort(key=lambda x: (rank.get(x.program.station, len(rank)), -x.program.duration,
+                                     x.program.station, x.program.start))
+        heads: list[Selected] = []
+        for x in selected:
+            head = next((h for h in heads if overlaps(h.program, x.program) and words[id(h)] & words[id(x)]), None)
+            if head is None:
+                heads.append(x)
+            else:
+                head.bundled.extend([(x.program, BUNDLE_OVERLAP)] + x.bundled)
+        selected = heads
+    for x in selected:
+        x.bundled.sort(key=lambda b: (b[0].start, b[0].station))
+    return sorted(selected, key=lambda x: (x.program.start, x.program.station))
+
+
+def rule_matches(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Program]:
+    """ルールが予約する放送（局選択・束ねの後）。"""
+    return [x.program for x in rule_selection(rule, programs, now, s)]
+
+
+def bundled_dict(p: Program, reason: str, rule_id: int | None) -> dict:
+    return {'station': p.station, 'start': p.start, 'end': p.end, 'title': p.title,
+            'reason': reason, 'rule_id': rule_id}
 
 
 def plan(programs: list[Program], rules: list[Rule], reservations: list[Reservation],
@@ -98,16 +166,26 @@ def plan(programs: list[Program], rules: list[Rule], reservations: list[Reservat
     rules_by_id = {r.id: r for r in rules}
     entries: dict[BroadcastKey, Entry] = {}
     for rule in rules:
-        for p in rule_matches(rule, programs, now, s):
-            entries.setdefault(p.key, Entry(key=p.key, program=p)).rule_ids.append(rule.id)
-    for e in entries.values():
-        e.rule_ids.sort()
-        e.adopted = min((rules_by_id[i] for i in e.rule_ids), key=adoption_order)
+        for x in rule_selection(rule, programs, now, s):
+            e = entries.setdefault(x.program.key, Entry(key=x.program.key, program=x.program))
+            e.rule_ids.append(rule.id)
+            e.bundled.extend(bundled_dict(p, reason, rule.id) for p, reason in x.bundled)
     for res in reservations:
         if res.snapshot is None or res.key in entries or res.state not in RES_OPEN_STATES:
             continue
         entries[res.key] = Entry(key=res.key, program=by_key.get(res.key), snapshot=res.snapshot,
                                  adopted=Rule.from_dict(res.snapshot))
+    for e in entries.values():
+        if e.snapshot is None:
+            e.rule_ids.sort()
+            e.adopted = min((rules_by_id[i] for i in e.rule_ids), key=adoption_order)
+        # 束ねた元: 自分で予約されている放送は除き、放送ごとに1件（複数ルールなら id の小さいもの）
+        seen: dict[BroadcastKey, dict] = {}
+        for b in sorted(e.bundled, key=lambda b: (b['start'], b['station'], b['rule_id'])):
+            k = (b['station'], b['start'], b['end'])
+            if k not in entries and k not in seen:
+                seen[k] = b
+        e.bundled = list(seen.values())
     return entries
 
 
@@ -220,19 +298,20 @@ def apply(entries: dict[BroadcastKey, Entry], existing: list[Reservation],
             r = Reservation(station=k[0], start=k[1], end=k[2])
         elif r.state not in RES_OPEN_STATES:
             continue
-        before = (r.rule_ids, r.snapshot, r.adopted_rule_id, r.title, r.pfm, r.img)
+        before = (r.rule_ids, r.snapshot, r.adopted_rule_id, r.title, r.pfm, r.img, r.bundled)
         r.rule_ids = list(e.rule_ids)
+        r.bundled = list(e.bundled)
         r.snapshot = e.snapshot
         r.adopted_rule_id = e.adopted_rule_id
         if e.program:
             r.title, r.pfm, r.img = e.program.title, e.program.pfm, e.program.img
-        if r.id is None or before != (r.rule_ids, r.snapshot, r.adopted_rule_id, r.title, r.pfm, r.img):
+        if r.id is None or before != (r.rule_ids, r.snapshot, r.adopted_rule_id, r.title, r.pfm, r.img, r.bundled):
             save.append(r)
     for r in existing:
         if r.key in entries or r.state not in RES_OPEN_STATES:
             continue
         if r.key in keep:
-            r.snapshot, r.rule_ids, r.adopted_rule_id = keep[r.key], [], None
+            r.snapshot, r.rule_ids, r.adopted_rule_id, r.bundled = keep[r.key], [], None, []
             save.append(r)
         else:
             delete.append(r)

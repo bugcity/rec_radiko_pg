@@ -63,6 +63,16 @@ function stamp(d) {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}00`;
 }
+const BUNDLE_JA = { same_episode: '同じ放送回', overlap: '時間が重なる' };
+// 束ねた元の一覧（1つの録音で代わりに録る放送）
+function bundledList(list, label) {
+  if (!list || !list.length) return null;
+  return h('div', { class: 'muted bundled' }, badge('bundled', `${list.length}件を束ねた`), ` ${label || 'この録音1件で次の放送の分も録る'}:`,
+    h('ul', {}, list.map((b) => h('li', {}, `${when(b.start, b.end)} ${stationName(b.station)} ${b.title}`, h('span', { class: 'muted' }, `（${BUNDLE_JA[b.reason] || b.reason}）`)))));
+}
+function bundledInto(b) {
+  return b ? h('div', { class: 'muted' }, badge('bundled', '束ねて録音'), ` ${when(b.start, b.end)} ${stationName(b.station)} ${b.title} の録音にまとめた`) : null;
+}
 function stationName(id) { const s = (STATIONS || []).find((x) => x.id === id); return s ? s.name : id; }
 function badge(cls, text) { return h('span', { class: 'badge ' + cls }, text || cls); }
 const STATE_JA = { scheduled: '予約中', recording: '録音中', done: '録音済み', failed: '失敗', cancelled: '取消' };
@@ -84,7 +94,8 @@ function progCard(p) {
   const r = p.reservation;
   const reserved = r && ['scheduled', 'recording', 'done'].includes(r.state);
   return h('div', { class: 'prog' + (reserved ? ' reserved' : '') + (p.end <= META.now ? ' past' : ''), onclick: () => showProgram(p) },
-    h('div', { class: 'time' }, when(p.start, p.end), ' ', stationName(p.station), r ? badge(r.state, STATE_JA[r.state]) : null),
+    h('div', { class: 'time' }, when(p.start, p.end), ' ', stationName(p.station), r ? badge(r.state, STATE_JA[r.state]) : null,
+      !r && p.bundled_into ? badge('bundled', '束ねて録音') : null, r && r.bundled && r.bundled.length ? badge('bundled', `${r.bundled.length}件を束ねた`) : null),
     h('div', { class: 't' }, p.title),
     p.pfm ? h('div', { class: 'pfm' }, p.pfm) : null);
 }
@@ -114,6 +125,7 @@ async function showProgram(p0) {
     h('h2', {}, p.title),
     h('div', { class: 'muted' }, `${p.station_name}（${p.station}） ${when(p.start, p.end)}`, p.genre ? ` / ${p.genre}` : ''),
     r ? h('div', { class: 'row' }, badge(r.state, STATE_JA[r.state]), r.adopted_rule_name ? `ルール: ${r.adopted_rule_name}` : '', r.detached ? badge('warn', 'ルールの写しで録音') : null) : null,
+    r ? bundledList(r.bundled) : bundledInto(p.bundled_into),
     !p.recordable ? h('div', { class: 'muted' }, 'タイムフリーの期限を過ぎているため録音できない') : null,
     p.ts_ng ? h('div', { class: 'muted' }, '注意: radiko 上でタイムフリー不可の可能性がある番組') : null,
     p.pfm ? h('p', {}, h('b', {}, '出演: '), p.pfm) : null,
@@ -199,11 +211,13 @@ async function viewUpcoming() {
     });
     return h('div', { class: 'card' },
       h('div', { class: 'row' }, h('b', {}, when(u.start, u.end)), stationName(u.station), badge(u.state, STATE_JA[u.state]),
-        u.detached ? badge('warn', 'ルールの写し') : null, u.parts.length > 1 ? badge('changed', `${u.parts.length}枠を連結`) : null),
+        u.detached ? badge('warn', 'ルールの写し') : null, u.parts.length > 1 ? badge('changed', `${u.parts.length}枠を連結`) : null,
+        u.bundled.length ? badge('bundled', `${u.bundled.length}件を束ねた`) : null),
       h('div', {}, u.title),
       h('div', { class: 'muted' }, `ルール: ${u.rule.name} / 録音: ${when(u.record_at)}以降 / 期限: ${when(u.deadline)}`),
       h('div', { class: 'muted' }, '保存先: ', u.output.path),
       u.parts.length > 1 ? h('ul', { class: 'muted' }, u.parts.map((p) => h('li', {}, `${hm(p.start)}-${hm(p.end)} ${p.title}`))) : null,
+      bundledList(u.bundled),
       u.last_error ? h('div', { class: 'muted' }, badge('failed', `${u.attempts}回失敗`), ' ', u.last_error, u.next_attempt_at ? ` / 次回 ${when(u.next_attempt_at)}` : '') : null,
       btn ? h('div', { class: 'row' }, btn) : null);
   });
@@ -287,7 +301,7 @@ async function viewRuleEdit(id) {
   let rule;
   if (!isNew) rule = await api(`/api/rules/${id}`);
   else if (q.station) rule = await api('/api/rules/propose', { method: 'POST', body: { station: q.station, start: q.start, end: q.end } });
-  else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, enabled: true, active_from: stamp(dt(META.now)) };
+  else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, bundle_overlaps: false, enabled: true, active_from: stamp(dt(META.now)) };
   delete rule.id; delete rule.created_at; delete rule.updated_at;
 
   const result = h('div', {}, h('div', { class: 'muted' }, '条件を入れると一致する放送がここに出る'));
@@ -317,7 +331,7 @@ async function viewRuleEdit(id) {
     } catch (e) { fill(result, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message)); lastDry = null; }
   }
   function renderDry(d) {
-    const st = { adopted: '採用', other_rule_adopted: '他ルールで録音', station_not_selected: '別局で録音' };
+    const st = { adopted: '採用', other_rule_adopted: '他ルールで録音', station_not_selected: '別局で録音', bundled: '束ねた' };
     const im = d.impact;
     fill(result, 
       h('h3', {}, '影響範囲'),
@@ -332,6 +346,9 @@ async function viewRuleEdit(id) {
         h('div', {}, m.title, m.pfm ? h('span', { class: 'muted' }, ` / ${m.pfm}`) : null),
         h('div', { class: 'muted' }, '一致: ', m.matched_by.join(', ') || '（NOT のみ）'),
         m.adopted_rule && m.status !== 'adopted' ? h('div', { class: 'muted' }, `採用: ${m.adopted_rule.name}`) : null,
+        m.bundled_into ? h('div', { class: 'muted' }, `${m.status === 'bundled' ? '束ね先' : '録る局'}: ${when(m.bundled_into.start, m.bundled_into.end)} ${stationName(m.bundled_into.station)} ${m.bundled_into.title}`,
+          m.reserved_by ? `（この放送も「${m.reserved_by.name}」で予約される）` : '') : null,
+        bundledList(m.bundled, 'この放送1件に束ねる'),
         m.also_matched_by && m.also_matched_by.length ? h('div', { class: 'muted' }, '他の由来: ', m.also_matched_by.map((x) => x.name).join(', ')) : null,
         m.output && m.concat_head !== false ? h('div', { class: 'muted' }, '保存先: ', m.output.path, ` / artist: ${m.output.artist} / album: ${m.output.album} / title: ${m.output.title}`) : null,
         m.concat ? h('div', { class: 'muted' }, m.concat_head ? `${m.concat.length}枠を連結: ` : '前の枠と連結: ', m.concat.map((c) => `${hm(c.start)}-${hm(c.end)}`).join(', ')) : null)));
@@ -374,6 +391,8 @@ async function viewRuleEdit(id) {
           inp('優先局（同じ放送回が複数局にあるとき、カンマ区切り）', () => rule.preferred_stations.join(','), (v) => { rule.preferred_stations = v.split(',').map((s) => s.trim()).filter(Boolean); }),
           inp('優先度（複数ルールが一致したとき大きい方を採用）', () => rule.priority, (v) => { rule.priority = parseInt(v || '0', 10) || 0; }, { type: 'number' }),
           h('label', {}, '有効', h('input', { type: 'checkbox', checked: rule.enabled, onchange: (e) => { rule.enabled = e.target.checked; changed(); } })),
+          h('label', {}, h('span', {}, h('input', { type: 'checkbox', checked: !!rule.bundle_overlaps, onchange: (e) => { rule.bundle_overlaps = e.target.checked; changed(); } }),
+            ' 時間が重なり同じ語に一致した放送は最長の1件に束ねる')),
           h('label', {}, h('span', {}, past, ' 放送済み（タイムフリー期間内）の回も録る')),
           h('label', {}, 'この時刻以降に始まる放送だけ (active_from)', af)),
         h('div', { class: 'row', style: 'margin-top:12px' }, save, del, h('button', { onclick: () => history.back() }, '戻る'))),

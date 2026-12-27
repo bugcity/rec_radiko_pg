@@ -87,6 +87,7 @@ class Rule:
     series_key: str = ''                               # 連結判定用。空なら番組名から作る
     preferred_stations: list[str] = field(default_factory=list)
     priority: int = 0                                  # 複数ルールが一致したときの採用順（大きいほど優先）
+    bundle_overlaps: bool = False                      # 時間が重なり同じ語に一致した放送を最長の1件に束ねる
     enabled: bool = True
     active_from: str = ''                              # これより前に始まる放送は予約しない（空なら制限なし）
     id: int | None = None
@@ -123,6 +124,7 @@ class Reservation:
     rule_ids: list[int] = field(default_factory=list)  # 現行ルールへの参照（由来）
     snapshot: dict | None = None                       # 参照を切ったときのルールの写し（Rule.to_dict 形式）
     adopted_rule_id: int | None = None                 # 採用ルール。snapshot 採用なら None
+    bundled: list[dict] = field(default_factory=list)  # 束ねた元の放送（station/start/end/title/reason/rule_id）
     title: str = ''
     pfm: str = ''
     img: str = ''

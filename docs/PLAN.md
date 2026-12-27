@@ -98,6 +98,7 @@
   - radiko_dayw → 曜日の葉
   - preferred_station_by_word → 条件ではなく同一放送の局選択として別に持つ
 - 放送の同一性は「局＋開始＋終了」
+  - 2026-12-28 ユーザー決定: ルール属性で「重複は1つの録音予約に束ねる（最長）」を選べる。移行するワードルールに付ける。束ねた元の放送が分かるように表示する（docs/QUESTIONS.md）
 - 1つの予約に複数の由来ルールが紐付く可能性があり、その中のひとつが採用される（保存先・タグは採用ルールの設定。競合は dry-run で見せる）
 - ルール変更時は予約への影響範囲を表示する（増える予約、消える予約、採用ルールが変わる予約）
 - 「予約は残すがルールは変える」選択がある。現行のルールに紐付いている間は参照関係で記録し、紐付かなくなるときは変更前のルールを予約側に記録して参照を切る
@@ -110,6 +111,7 @@
 - 保存先とタグは現行のテンプレート方式（artist/album/title/filename/storage_dir、strftime と埋め込み）を引き継ぐ
 
 - MCP ツール: search_programs / dry_run_rule / list_rules / add_rule / update_rule / remove_rule / list_upcoming / cancel_reservation / recording_history / recommendations
+  - 2026-12-28 ユーザー決定で reserve_once（この回だけ予約）を追加（docs/QUESTIONS.md）
 
 - skill の範囲: 検索 → dry-run 提示 → 確定 → 予約予定報告の手順、ルール提案の作法、レコメンドの根拠提示
 

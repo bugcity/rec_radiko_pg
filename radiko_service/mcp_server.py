@@ -18,6 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 INSTRUCTIONS = """radiko 録音サービスの操作。
 ルールを追加・変更・削除する前に必ず dry_run_rule で結果を利用者に見せ、了承を得てから確定する。
 確定後は list_upcoming で次回録音日時を報告する。
+「この回だけ」録るときはルールを作らず reserve_once を使う（放送は search_programs で特定する）。
 条件木: 葉 {"field","op","value"}、節 {"and":[...]} / {"or":[...]} / {"not":{...}}。
 field: title(番組名) pfm(出演者) desc(説明文) station(局コード) weekday(月..日) time("HH:MM-HH:MM")
 op: exact / contains / prefix / regex（regex 以外は全角半角・空白・記号の差を無視）。
@@ -72,11 +73,12 @@ def build(client: httpx.Client | None = None) -> MCPServer:
     def dry_run_rule(rule: dict | None = None, rule_id: int | None = None, remove: bool = False) -> dict:
         """ルールを確定する前の結果を返す。確定前に必ず呼び、利用者に見せる。
         - 追加: rule に新しいルール（name, condition 必須。template, series_key, preferred_stations, priority,
-          enabled, active_from は任意）
+          bundle_overlaps, enabled, active_from は任意）
         - 変更: rule_id と、rule に変える項目だけ
         - 削除: rule_id と remove=true
         戻り値: matches（一致した放送、status: adopted=このルールで録る / other_rule_adopted=他ルールの設定で録る /
-        station_not_selected=同じ放送回を別局で録る、output.path=保存先、concat=連結）、
+        station_not_selected=同じ放送回を別局で録る / bundled=時間の重なる最長の放送に束ねた（bundled_into が束ね先）、
+        bundled=この放送に束ねた元、output.path=保存先、concat=連結）、
         impact（added/removed/adopted_changed）、duplicates（同じ放送回を複数局で録る競合）。"""
         body: dict = {'replace_id': rule_id, 'remove': remove}
         if not remove:
@@ -119,7 +121,22 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         return {'reservation_ids': [p['id'] for p in u['parts']], 'station': u['station'], 'start': u['start'],
                 'end': u['end'], 'title': u['title'], 'state': u['state'], 'rule': u['rule']['name'],
                 'detached': u['detached'], 'path': u['output']['path'], 'record_at': u['record_at'],
-                'parts': len(u['parts']), 'last_error': u['last_error']}
+                'parts': len(u['parts']), 'last_error': u['last_error'],
+                'bundled': [{k: b[k] for k in ('station', 'start', 'end', 'title', 'reason')} for b in u['bundled']]}
+
+    @mcp.tool()
+    def reserve_once(station: str, start: str, end: str, template: dict | None = None,
+                     name: str | None = None) -> dict:
+        """「この回だけ」予約する。ルールは作らない。放送は search_programs の station / start / end で指定する。
+        template（artist/album/title/filename/storage_dir）を省略すると既定の保存先・タグ。
+        すでにルールで予約されている放送なら、その予約を返す（取り消し済みなら予約に戻す）。
+        戻り値は予約と、それを含む録音予定（upcoming。保存先と録音開始時刻）。"""
+        res = api('POST', '/api/reservations/once', json={'station': station, 'start': start, 'end': end,
+                                                          'template': template, 'name': name})
+        job = next((u for u in api('GET', '/api/upcoming') if any(p['id'] == res['id'] for p in u['parts'])), None)
+        return {'reservation': {k: res[k] for k in ('id', 'station', 'start', 'end', 'title', 'state',
+                                                    'adopted_rule_name', 'detached', 'record_at')},
+                'upcoming': _brief_job(job) if job else None}
 
     @mcp.tool()
     def list_upcoming(days: int | None = None, rule_id: int | None = None) -> list[dict]:

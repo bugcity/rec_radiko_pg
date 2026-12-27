@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS rules (
     series_key TEXT NOT NULL DEFAULT '',
     preferred_stations TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 0,
+    bundle_overlaps INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     active_from TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     state TEXT NOT NULL,
     snapshot TEXT,
     adopted_rule_id INTEGER,
+    bundled TEXT NOT NULL DEFAULT '[]',
     title TEXT NOT NULL DEFAULT '',
     pfm TEXT NOT NULL DEFAULT '',
     img TEXT NOT NULL DEFAULT '',
@@ -99,6 +101,12 @@ CREATE TABLE IF NOT EXISTS health (
 );
 """
 
+# 既存の DB に後から足した列（CREATE TABLE IF NOT EXISTS では足されないため）
+ADDED_COLUMNS = (
+    ('rules', 'bundle_overlaps', 'INTEGER NOT NULL DEFAULT 0'),
+    ('reservations', 'bundled', "TEXT NOT NULL DEFAULT '[]'"),
+)
+
 
 class Database:
     def __init__(self, path: Path | str):
@@ -110,6 +118,10 @@ class Database:
         self._conn.execute('PRAGMA foreign_keys = ON')
         self._conn.execute('PRAGMA journal_mode = WAL')
         self._conn.executescript(SCHEMA)
+        for table, column, decl in ADDED_COLUMNS:
+            cols = {r['name'] for r in self._conn.execute(f'PRAGMA table_info({table})')}
+            if column not in cols:
+                self._conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {decl}')
         self._lock = threading.RLock()
         self._depth = 0
 
@@ -171,7 +183,7 @@ class Database:
             id=row['id'], name=row['name'], condition=json.loads(row['condition']),
             template=json.loads(row['template']), series_key=row['series_key'],
             preferred_stations=json.loads(row['preferred_stations']), priority=row['priority'],
-            enabled=bool(row['enabled']), active_from=row['active_from'],
+            bundle_overlaps=bool(row['bundle_overlaps']), enabled=bool(row['enabled']), active_from=row['active_from'],
             created_at=row['created_at'], updated_at=row['updated_at'])
 
     def rules(self) -> list[Rule]:
@@ -184,10 +196,11 @@ class Database:
     def insert_rule(self, rule: Rule, now: str) -> int:
         with self.tx() as c:
             cur = c.execute(
-                'INSERT INTO rules (name, condition, template, series_key, preferred_stations, priority, enabled,'
-                ' active_from, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO rules (name, condition, template, series_key, preferred_stations, priority, bundle_overlaps,'
+                ' enabled, active_from, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                 (rule.name, json.dumps(rule.condition, ensure_ascii=False), json.dumps(rule.template, ensure_ascii=False),
-                 rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.enabled),
+                 rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.bundle_overlaps),
+                 int(rule.enabled),
                  rule.active_from, now, now))
             return int(cur.lastrowid)
 
@@ -195,9 +208,10 @@ class Database:
         with self.tx() as c:
             c.execute(
                 'UPDATE rules SET name=?, condition=?, template=?, series_key=?, preferred_stations=?, priority=?,'
-                ' enabled=?, active_from=?, updated_at=? WHERE id=?',
+                ' bundle_overlaps=?, enabled=?, active_from=?, updated_at=? WHERE id=?',
                 (rule.name, json.dumps(rule.condition, ensure_ascii=False), json.dumps(rule.template, ensure_ascii=False),
-                 rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.enabled),
+                 rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.bundle_overlaps),
+                 int(rule.enabled),
                  rule.active_from, now, rule.id))
 
     def delete_rule(self, rule_id: int) -> None:
@@ -210,7 +224,7 @@ class Database:
             id=row['id'], station=row['station'], start=row['start'], end=row['end'], state=row['state'],
             rule_ids=links.get(row['id'], []),
             snapshot=json.loads(row['snapshot']) if row['snapshot'] else None,
-            adopted_rule_id=row['adopted_rule_id'], title=row['title'], pfm=row['pfm'], img=row['img'],
+            adopted_rule_id=row['adopted_rule_id'], bundled=json.loads(row['bundled']), title=row['title'], pfm=row['pfm'], img=row['img'],
             attempts=row['attempts'], next_attempt_at=row['next_attempt_at'], last_error=row['last_error'],
             created_at=row['created_at'], updated_at=row['updated_at'])
 
@@ -229,20 +243,22 @@ class Database:
     def save_reservation(self, res: Reservation, now: str) -> int:
         """id があれば更新、なければ追加。由来ルールの参照も書き換える。"""
         snap = json.dumps(res.snapshot, ensure_ascii=False) if res.snapshot is not None else None
+        bundled = json.dumps(res.bundled, ensure_ascii=False)
         with self.tx() as c:
             if res.id is None:
                 cur = c.execute(
-                    'INSERT INTO reservations (station, start, end, state, snapshot, adopted_rule_id, title, pfm, img,'
-                    ' attempts, next_attempt_at, last_error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (res.station, res.start, res.end, res.state, snap, res.adopted_rule_id, res.title, res.pfm, res.img,
+                    'INSERT INTO reservations (station, start, end, state, snapshot, adopted_rule_id, bundled, title, pfm,'
+                    ' img, attempts, next_attempt_at, last_error, created_at, updated_at)'
+                    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (res.station, res.start, res.end, res.state, snap, res.adopted_rule_id, bundled, res.title, res.pfm, res.img,
                      res.attempts, res.next_attempt_at, res.last_error, now, now))
                 res.id = int(cur.lastrowid)
                 res.created_at = now
             else:
                 c.execute(
-                    'UPDATE reservations SET state=?, snapshot=?, adopted_rule_id=?, title=?, pfm=?, img=?, attempts=?,'
-                    ' next_attempt_at=?, last_error=?, updated_at=? WHERE id=?',
-                    (res.state, snap, res.adopted_rule_id, res.title, res.pfm, res.img, res.attempts,
+                    'UPDATE reservations SET state=?, snapshot=?, adopted_rule_id=?, bundled=?, title=?, pfm=?, img=?,'
+                    ' attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?',
+                    (res.state, snap, res.adopted_rule_id, bundled, res.title, res.pfm, res.img, res.attempts,
                      res.next_attempt_at, res.last_error, now, res.id))
             c.execute('DELETE FROM reservation_rules WHERE reservation_id = ?', (res.id,))
             c.executemany('INSERT INTO reservation_rules (reservation_id, rule_id) VALUES (?, ?)',

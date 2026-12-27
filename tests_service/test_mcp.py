@@ -11,7 +11,8 @@ from .helpers import make_service
 from .test_core import stations_basic
 
 EXPECTED_TOOLS = {'search_programs', 'dry_run_rule', 'list_rules', 'add_rule', 'update_rule', 'remove_rule',
-                  'list_upcoming', 'cancel_reservation', 'recording_history', 'recommendations'}
+                  'list_upcoming', 'cancel_reservation', 'recording_history', 'recommendations',
+                  'reserve_once'}
 
 
 @pytest.fixture
@@ -31,7 +32,7 @@ def call(mcp, name, **args):
     return json.loads(r.content[0].text)
 
 
-def test_tool_list_matches_plan(mcp):
+def test_tool_list_matches_plan_and_answers(mcp):
     m, _ = mcp
     assert {t.name for t in asyncio.run(m.list_tools())} == EXPECTED_TOOLS
 

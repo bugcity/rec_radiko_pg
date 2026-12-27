@@ -162,7 +162,11 @@ class Service:
         return (self.now() - timedelta(days=self.cfg.recording.timefree_days)).strftime(TIME_FMT)
 
     def _with_reservation(self, progs: list[Program]) -> list[dict]:
-        res = {r.key: r for r in self.db.reservations()}
+        all_res = self.db.reservations()
+        res = {r.key: r for r in all_res}
+        # 束ねた元の放送 → 代わりに録る予約（取消・失敗確定は代わりにならないので除く）
+        into = {(b['station'], b['start'], b['end']): r for r in all_res
+                if r.state not in (RES_CANCELLED, RES_FAILED) for b in r.bundled}
         names = {r.id: r.name for r in self.db.rules()}
         out = []
         for p in progs:
@@ -172,7 +176,11 @@ class Service:
             d['reservation'] = None if r is None else {
                 'id': r.id, 'state': r.state, 'adopted_rule_id': r.adopted_rule_id,
                 'adopted_rule_name': names.get(r.adopted_rule_id) if r.snapshot is None else r.snapshot.get('name'),
-                'rule_ids': r.rule_ids, 'detached': r.snapshot is not None}
+                'rule_ids': r.rule_ids, 'detached': r.snapshot is not None,
+                'bundled': r.bundled}
+            b = into.get(p.key) if r is None else None
+            d['bundled_into'] = None if b is None else {
+                'id': b.id, 'station': b.station, 'start': b.start, 'end': b.end, 'title': b.title, 'state': b.state}
             out.append(d)
         return out
 
@@ -221,8 +229,10 @@ class Service:
                 raise Invalid('active_from は YYYYMMDDHHMMSS') from e
         if not isinstance(rule.preferred_stations, list) or not all(isinstance(s, str) for s in rule.preferred_stations):
             raise Invalid('preferred_stations は局コードのリスト')
-        if not isinstance(rule.priority, int):
+        if not isinstance(rule.priority, int) or isinstance(rule.priority, bool):
             raise Invalid('priority は整数')
+        if not isinstance(rule.bundle_overlaps, bool):
+            raise Invalid('bundle_overlaps は true / false')
 
     def rule_from_input(self, data: dict, base: Rule | None = None) -> Rule:
         data = {k: v for k, v in data.items() if k not in ('id', 'created_at', 'updated_at')}
@@ -302,17 +312,16 @@ class Service:
         p = e.program
         return {**key_dict(e.key), 'title': p.title if p else (res.title if res else ''),
                 'reservation_id': res.id if res else None,
-                'adopted_rule': {'id': e.adopted_rule_id, 'name': e.adopted.name if e.adopted else None}}
+                'adopted_rule': {'id': e.adopted_rule_id, 'name': e.adopted.name if e.adopted else None},
+                'bundled': e.bundled}
 
     def _match_report(self, rule: Rule, after: dict, existing: dict, programs: dict, names: dict) -> list[dict]:
         """dry-run: このルールの一致一覧。保存先・連結・採用・局選択を添える。"""
         now = self.now()
-        selected = planner.rule_matches(rule, list(programs.values()), now, self.settings)
-        selected_keys = {p.key for p in selected}
-        hits = [p for p in programs.values()
-                if (not rule.active_from or p.start >= rule.active_from)
-                and self.settings.deadline(p.start) > now
-                and conditions.evaluate(rule.condition, p.field)] if rule.enabled else []
+        selected = planner.rule_selection(rule, list(programs.values()), now, self.settings)
+        selected_keys = {x.program.key for x in selected}
+        bundled_into = {b.key: (x.program, reason) for x in selected for b, reason in x.bundled}
+        hits = planner.rule_hits(rule, list(programs.values()), now, self.settings)
         groups = planner.group_items(planner.items_from_entries(after), self.settings)
         group_of = {it.key: g for g in groups for it in g}
         out = []
@@ -324,12 +333,18 @@ class Service:
                  'matched_by': [conditions.describe(l) for l in conditions.matched_leaves(rule.condition, p.field)],
                  'state': res.state if res else None}
             if p.key not in selected_keys:
-                d['status'] = 'station_not_selected'   # 同じ放送回を別局で録る
+                head, reason = bundled_into[p.key]
+                # station_not_selected: 同じ放送回を別局で録る / bundled: 時間の重なる最長の放送に束ねた
+                d['status'] = 'station_not_selected' if reason == planner.BUNDLE_SAME_EPISODE else 'bundled'
+                d['bundled_into'] = {**key_dict(head.key), 'title': head.title}
+                if e:   # ほかのルールや「この回だけ」で、この放送自体も予約される
+                    d['reserved_by'] = {'id': e.adopted_rule_id, 'name': e.adopted.name if e.adopted else None}
                 out.append(d)
                 continue
             d['status'] = 'adopted' if e and e.adopted_rule_id == rule.id else 'other_rule_adopted'
             d['adopted_rule'] = {'id': e.adopted_rule_id, 'name': e.adopted.name} if e else None
             d['also_matched_by'] = [{'id': i, 'name': names.get(i)} for i in (e.rule_ids if e else []) if i != rule.id]
+            d['bundled'] = e.bundled if e else []
             g = group_of.get(p.key)
             if g:
                 tags = planner.render_group(g, self.settings)
@@ -554,6 +569,8 @@ class Service:
                 'deadline': j['deadline'].strftime(TIME_FMT),
                 'attempts': first.attempts, 'last_error': first.last_error, 'next_attempt_at': first.next_attempt_at,
                 'parts': [self.reservation_dict(p) for p in j['parts']],
+                # 束ねた元（この録音1件で代わりに録る放送）。枠ごとの bundled をまとめたもの
+                'bundled': [b for p in j['parts'] for b in p.bundled],
             })
         return out
 

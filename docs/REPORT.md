@@ -4,6 +4,21 @@
 
 形式:
 
+## 2026-12-27 段階5: skill 同梱
+
+- やったこと:
+  - `skills/rec-radiko/SKILL.md` を追加（frontmatter の name / description つき。Muse 以外のエージェントでも同じ手順で使える形）。
+    - 大原則: 確定前に dry-run を見せる / 確定後は予約予定で次回録音日時を報告 / 条件木は AI が書く。
+    - 検索 → dry-run（見せる項目: 一致件数、保存先・タグ、他ルール採用・別局選択、連結、放送済み、タイムフリー不可、影響範囲、競合）→ 確定 → 予約予定報告。
+    - ルール提案の作法: 条件木の書き方と例、狭く始めて dry-run を見て広げる、template / series_key / preferred_stations / priority / active_from の使い分け（active_from は既定で現在時刻）。
+    - 変更・削除: 消える予約を見せて残すか聞き、`keep` に渡す。
+    - 失敗と止まったルールの見つけ方、おすすめは reason と evidence を必ず添える。
+    - 単発予約は MCP ツールがないため Web UI を案内（QUESTIONS 参照）。
+- テスト結果:
+  - `uv run pytest -q tests_service` → `58 passed`（skill: frontmatter、条件木の例2つが検証を通る、本文で使うツール名がすべて MCP サーバーに存在する）
+  - 実際の AI エージェントに skill を読ませての確認は未実施。
+- 残件: 段階6。
+
 ## 2026-12-27 段階4: MCP サーバー
 
 - やったこと:

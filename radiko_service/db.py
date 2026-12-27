@@ -1,0 +1,307 @@
+"""SQLite による状態保存。状態の正本はここだけ。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterable, Iterator
+
+from .models import Program, Reservation, Rule, BroadcastKey
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS stations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ascii_name TEXT NOT NULL DEFAULT '',
+    region_id TEXT NOT NULL DEFAULT '',
+    region_name TEXT NOT NULL DEFAULT '',
+    area_id TEXT NOT NULL DEFAULT '',
+    logo TEXT NOT NULL DEFAULT '',
+    timefree INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS programs (
+    station TEXT NOT NULL,
+    start TEXT NOT NULL,
+    end TEXT NOT NULL,
+    raw_title TEXT NOT NULL,
+    pfm TEXT NOT NULL DEFAULT '',
+    desc TEXT NOT NULL DEFAULT '',
+    info TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    img TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
+    ts_ng INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (station, start, end)
+);
+CREATE INDEX IF NOT EXISTS programs_start ON programs(start);
+CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    template TEXT NOT NULL,
+    series_key TEXT NOT NULL DEFAULT '',
+    preferred_stations TEXT NOT NULL DEFAULT '[]',
+    priority INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    active_from TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reservations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station TEXT NOT NULL,
+    start TEXT NOT NULL,
+    end TEXT NOT NULL,
+    state TEXT NOT NULL,
+    snapshot TEXT,
+    adopted_rule_id INTEGER,
+    title TEXT NOT NULL DEFAULT '',
+    pfm TEXT NOT NULL DEFAULT '',
+    img TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (station, start, end)
+);
+CREATE TABLE IF NOT EXISTS reservation_rules (
+    reservation_id INTEGER NOT NULL REFERENCES reservations(id) ON DELETE CASCADE,
+    rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+    PRIMARY KEY (reservation_id, rule_id)
+);
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_ids TEXT NOT NULL,
+    station TEXT NOT NULL,
+    start TEXT NOT NULL,
+    end TEXT NOT NULL,
+    title TEXT NOT NULL,
+    pfm TEXT NOT NULL DEFAULT '',
+    rule_id INTEGER,
+    rule_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    filepath TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    parts TEXT NOT NULL DEFAULT '[]',
+    finished_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
+CREATE INDEX IF NOT EXISTS history_rule ON history(rule_id);
+CREATE TABLE IF NOT EXISTS health (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class Database:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        if self.path != ':memory:':
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute('PRAGMA foreign_keys = ON')
+        self._conn.execute('PRAGMA journal_mode = WAL')
+        self._conn.executescript(SCHEMA)
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        """書き込みはすべてこの中で行う（入れ子可）。"""
+        with self._lock:
+            if self._depth == 0:
+                self._conn.execute('BEGIN IMMEDIATE')
+            self._depth += 1
+            try:
+                yield self._conn
+            except BaseException:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._conn.execute('ROLLBACK')
+                raise
+            self._depth -= 1
+            if self._depth == 0:
+                self._conn.execute('COMMIT')
+
+    def q(self, sql: str, params: Iterable = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).fetchall()
+
+    # ---- stations ----
+    def upsert_stations(self, rows: list[dict]) -> None:
+        with self.tx() as c:
+            for i, r in enumerate(rows):
+                c.execute(
+                    'INSERT INTO stations (id, name, ascii_name, region_id, region_name, area_id, logo, timefree, sort_order)'
+                    ' VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,'
+                    ' ascii_name=excluded.ascii_name, region_id=excluded.region_id, region_name=excluded.region_name,'
+                    ' area_id=excluded.area_id, logo=excluded.logo, timefree=excluded.timefree, sort_order=excluded.sort_order',
+                    (r['id'], r['name'], r.get('ascii_name', ''), r.get('region_id', ''), r.get('region_name', ''),
+                     r.get('area_id', ''), r.get('logo', ''), int(r.get('timefree', 1)), i))
+
+    def stations(self) -> list[dict]:
+        return [dict(r) for r in self.q('SELECT * FROM stations ORDER BY sort_order, id')]
+
+    # ---- programs ----
+    def replace_station_programs(self, station: str, programs: list[Program]) -> None:
+        """局の番組表を radiko の取得結果で置き換える（保持範囲を radiko に合わせる）。"""
+        with self.tx() as c:
+            c.execute('DELETE FROM programs WHERE station = ?', (station,))
+            c.executemany(
+                'INSERT OR REPLACE INTO programs (station, start, end, raw_title, pfm, desc, info, url, img, genre, ts_ng)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                [(p.station, p.start, p.end, p.raw_title or p.title, p.pfm, p.desc, p.info, p.url, p.img, p.genre, p.ts_ng)
+                 for p in programs])
+
+    def program_rows(self, where: str = '', params: Iterable = ()) -> list[sqlite3.Row]:
+        return self.q(f'SELECT * FROM programs {where} ORDER BY start, station', params)
+
+    # ---- rules ----
+    @staticmethod
+    def _rule(row: sqlite3.Row) -> Rule:
+        return Rule(
+            id=row['id'], name=row['name'], condition=json.loads(row['condition']),
+            template=json.loads(row['template']), series_key=row['series_key'],
+            preferred_stations=json.loads(row['preferred_stations']), priority=row['priority'],
+            enabled=bool(row['enabled']), active_from=row['active_from'],
+            created_at=row['created_at'], updated_at=row['updated_at'])
+
+    def rules(self) -> list[Rule]:
+        return [self._rule(r) for r in self.q('SELECT * FROM rules ORDER BY id')]
+
+    def rule(self, rule_id: int) -> Rule | None:
+        rows = self.q('SELECT * FROM rules WHERE id = ?', (rule_id,))
+        return self._rule(rows[0]) if rows else None
+
+    def insert_rule(self, rule: Rule, now: str) -> int:
+        with self.tx() as c:
+            cur = c.execute(
+                'INSERT INTO rules (name, condition, template, series_key, preferred_stations, priority, enabled,'
+                ' active_from, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                (rule.name, json.dumps(rule.condition, ensure_ascii=False), json.dumps(rule.template, ensure_ascii=False),
+                 rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.enabled),
+                 rule.active_from, now, now))
+            return int(cur.lastrowid)
+
+    def update_rule(self, rule: Rule, now: str) -> None:
+        with self.tx() as c:
+            c.execute(
+                'UPDATE rules SET name=?, condition=?, template=?, series_key=?, preferred_stations=?, priority=?,'
+                ' enabled=?, active_from=?, updated_at=? WHERE id=?',
+                (rule.name, json.dumps(rule.condition, ensure_ascii=False), json.dumps(rule.template, ensure_ascii=False),
+                 rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.enabled),
+                 rule.active_from, now, rule.id))
+
+    def delete_rule(self, rule_id: int) -> None:
+        with self.tx() as c:
+            c.execute('DELETE FROM rules WHERE id = ?', (rule_id,))
+
+    # ---- reservations ----
+    def _reservation(self, row: sqlite3.Row, links: dict[int, list[int]]) -> Reservation:
+        return Reservation(
+            id=row['id'], station=row['station'], start=row['start'], end=row['end'], state=row['state'],
+            rule_ids=links.get(row['id'], []),
+            snapshot=json.loads(row['snapshot']) if row['snapshot'] else None,
+            adopted_rule_id=row['adopted_rule_id'], title=row['title'], pfm=row['pfm'], img=row['img'],
+            attempts=row['attempts'], next_attempt_at=row['next_attempt_at'], last_error=row['last_error'],
+            created_at=row['created_at'], updated_at=row['updated_at'])
+
+    def reservations(self, where: str = '', params: Iterable = ()) -> list[Reservation]:
+        with self._lock:
+            rows = self.q(f'SELECT * FROM reservations {where} ORDER BY start, station', params)
+            links: dict[int, list[int]] = {}
+            for r in self.q('SELECT reservation_id, rule_id FROM reservation_rules ORDER BY rule_id'):
+                links.setdefault(r['reservation_id'], []).append(r['rule_id'])
+            return [self._reservation(r, links) for r in rows]
+
+    def reservation(self, res_id: int) -> Reservation | None:
+        found = self.reservations('WHERE id = ?', (res_id,))
+        return found[0] if found else None
+
+    def save_reservation(self, res: Reservation, now: str) -> int:
+        """id があれば更新、なければ追加。由来ルールの参照も書き換える。"""
+        snap = json.dumps(res.snapshot, ensure_ascii=False) if res.snapshot is not None else None
+        with self.tx() as c:
+            if res.id is None:
+                cur = c.execute(
+                    'INSERT INTO reservations (station, start, end, state, snapshot, adopted_rule_id, title, pfm, img,'
+                    ' attempts, next_attempt_at, last_error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (res.station, res.start, res.end, res.state, snap, res.adopted_rule_id, res.title, res.pfm, res.img,
+                     res.attempts, res.next_attempt_at, res.last_error, now, now))
+                res.id = int(cur.lastrowid)
+                res.created_at = now
+            else:
+                c.execute(
+                    'UPDATE reservations SET state=?, snapshot=?, adopted_rule_id=?, title=?, pfm=?, img=?, attempts=?,'
+                    ' next_attempt_at=?, last_error=?, updated_at=? WHERE id=?',
+                    (res.state, snap, res.adopted_rule_id, res.title, res.pfm, res.img, res.attempts,
+                     res.next_attempt_at, res.last_error, now, res.id))
+            c.execute('DELETE FROM reservation_rules WHERE reservation_id = ?', (res.id,))
+            c.executemany('INSERT INTO reservation_rules (reservation_id, rule_id) VALUES (?, ?)',
+                          [(res.id, rid) for rid in res.rule_ids])
+            res.updated_at = now
+            return res.id
+
+    def delete_reservation(self, res_id: int) -> None:
+        with self.tx() as c:
+            c.execute('DELETE FROM reservations WHERE id = ?', (res_id,))
+
+    def reservation_by_key(self, key: BroadcastKey) -> Reservation | None:
+        found = self.reservations('WHERE station = ? AND start = ? AND end = ?', key)
+        return found[0] if found else None
+
+    # ---- history ----
+    def add_history(self, h: dict) -> int:
+        with self.tx() as c:
+            cur = c.execute(
+                'INSERT INTO history (reservation_ids, station, start, end, title, pfm, rule_id, rule_name, status,'
+                ' reason, filepath, attempts, parts, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (json.dumps(h['reservation_ids']), h['station'], h['start'], h['end'], h['title'], h.get('pfm', ''),
+                 h.get('rule_id'), h.get('rule_name', ''), h['status'], h.get('reason', ''), h.get('filepath', ''),
+                 h.get('attempts', 0), json.dumps(h.get('parts', []), ensure_ascii=False), h['finished_at']))
+            return int(cur.lastrowid)
+
+    def history(self, limit: int = 100, offset: int = 0, status: str | None = None,
+                rule_id: int | None = None) -> list[dict]:
+        where, params = [], []
+        if status:
+            where.append('status = ?')
+            params.append(status)
+        if rule_id is not None:
+            where.append('rule_id = ?')
+            params.append(rule_id)
+        sql = 'SELECT * FROM history' + (' WHERE ' + ' AND '.join(where) if where else '')
+        sql += ' ORDER BY finished_at DESC, id DESC LIMIT ? OFFSET ?'
+        out = []
+        for r in self.q(sql, [*params, limit, offset]):
+            d = dict(r)
+            d['reservation_ids'] = json.loads(d['reservation_ids'])
+            d['parts'] = json.loads(d['parts'])
+            out.append(d)
+        return out
+
+    def purge_history(self, before: str) -> int:
+        with self.tx() as c:
+            return c.execute('DELETE FROM history WHERE finished_at < ?', (before,)).rowcount
+
+    def last_recorded(self) -> dict[int, str]:
+        """ルールごとの最終録音（成功）日時。"""
+        rows = self.q("SELECT rule_id, MAX(finished_at) AS t FROM history WHERE status = 'success'"
+                      " AND rule_id IS NOT NULL GROUP BY rule_id")
+        return {r['rule_id']: r['t'] for r in rows}
+
+    # ---- health ----
+    def set_health(self, key: str, value) -> None:
+        with self.tx() as c:
+            c.execute('INSERT INTO health (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                      (key, json.dumps(value, ensure_ascii=False)))
+
+    def health(self) -> dict:
+        return {r['key']: json.loads(r['value']) for r in self.q('SELECT key, value FROM health')}

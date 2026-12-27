@@ -1,0 +1,243 @@
+"""予約生成。番組表とルールから「録音すべき放送」の集合を作る（副作用なし）。
+
+定義:
+- 放送の同一性は (局, 開始, 終了)。予約は放送ごとに1件。
+- ルールの一致: 有効なルールの条件木が番組に一致し、開始が active_from 以降で、
+  タイムフリーの締め切り前であること。
+- 局選択: 1つのルールの一致の中に、同じ放送回（表記差を除いた番組名・開始・終了が同じ）が
+  複数局にあれば1局だけ残す。順位は preferred_stations の順、なければ局コード順。
+  条件ではなく一致の後に行う選択なので、検索対象局は絞らない。
+- 由来: 予約に一致したルールすべて（参照）。由来があるうちは参照で持つ。
+- 写し: 由来のない予約は、予約側に持つルールの写し（snapshot）で録音する。
+  「この回だけ」の予約と、ルール変更で参照を切って残した予約がこれにあたる。
+  由来ができれば写しは捨てて参照に戻る。
+- 採用: 由来が複数なら priority の大きいもの、同じなら id の小さいものを採用する。
+  保存先・タグは採用ルールの設定を使う。
+- 連結: 採用元（ルールまたは同じ写し）・局・連結キーが同じで、間隔が
+  multi_part_max_gap 以内に続く放送を1ファイルにまとめる。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+from . import conditions
+from .models import (BroadcastKey, Program, Reservation, Rule, RES_OPEN_STATES, RES_SCHEDULED,
+                     TIME_FMT, parse_time)
+from .templates import render
+from .text import episode_title, series_key as make_series_key, title_key as make_title_key
+
+
+@dataclass
+class Settings:
+    key_strip_regex: list[str]
+    timefree_days: int = 7
+    deadline_margin_minutes: int = 60
+    start_delay_minutes: int = 5
+    multi_part_max_gap_minutes: int = 10
+
+    def deadline(self, start: str) -> datetime:
+        """再試行の締め切り（タイムフリー聴取期限 - 余裕）。"""
+        return parse_time(start) + timedelta(days=self.timefree_days) - timedelta(minutes=self.deadline_margin_minutes)
+
+    def record_at(self, end: str) -> datetime:
+        return parse_time(end) + timedelta(minutes=self.start_delay_minutes)
+
+
+@dataclass
+class Entry:
+    key: BroadcastKey
+    program: Program | None
+    rule_ids: list[int] = field(default_factory=list)
+    snapshot: dict | None = None
+    adopted: Rule | None = None
+
+    @property
+    def adopted_rule_id(self) -> int | None:
+        return None if self.snapshot is not None else (self.adopted.id if self.adopted else None)
+
+    @property
+    def source(self) -> tuple:
+        """採用元の同一性。連結判定と採用変更の判定に使う。"""
+        if self.snapshot is not None:
+            return ('snapshot', json.dumps(self.snapshot, sort_keys=True, ensure_ascii=False))
+        return ('rule', self.adopted.id if self.adopted else None)
+
+
+def adoption_order(rule: Rule) -> tuple:
+    return (-rule.priority, rule.id if rule.id is not None else 0)
+
+
+def episode_key(p: Program) -> tuple:
+    return (episode_title(p.title), p.start, p.end)
+
+
+def rule_matches(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Program]:
+    """ルールが予約する放送（局選択の後）。"""
+    if not rule.enabled:
+        return []
+    hits = [p for p in programs
+            if (not rule.active_from or p.start >= rule.active_from)
+            and s.deadline(p.start) > now
+            and conditions.evaluate(rule.condition, p.field)]
+    rank = {st: i for i, st in enumerate(rule.preferred_stations)}
+    best: dict[tuple, Program] = {}
+    for p in hits:
+        k = episode_key(p)
+        cur = best.get(k)
+        if cur is None or (rank.get(p.station, len(rank)), p.station) < (rank.get(cur.station, len(rank)), cur.station):
+            best[k] = p
+    return sorted(best.values(), key=lambda p: (p.start, p.station))
+
+
+def plan(programs: list[Program], rules: list[Rule], reservations: list[Reservation],
+         now: datetime, s: Settings) -> dict[BroadcastKey, Entry]:
+    """録音すべき放送の集合。reservations は既存の予約（写しを持つものを拾うため）。"""
+    by_key = {p.key: p for p in programs}
+    rules_by_id = {r.id: r for r in rules}
+    entries: dict[BroadcastKey, Entry] = {}
+    for rule in rules:
+        for p in rule_matches(rule, programs, now, s):
+            entries.setdefault(p.key, Entry(key=p.key, program=p)).rule_ids.append(rule.id)
+    for e in entries.values():
+        e.rule_ids.sort()
+        e.adopted = min((rules_by_id[i] for i in e.rule_ids), key=adoption_order)
+    for res in reservations:
+        if res.snapshot is None or res.key in entries or res.state not in RES_OPEN_STATES:
+            continue
+        entries[res.key] = Entry(key=res.key, program=by_key.get(res.key), snapshot=res.snapshot,
+                                 adopted=Rule.from_dict(res.snapshot))
+    return entries
+
+
+# ---- 連結と保存先 ----
+
+@dataclass
+class Item:
+    """連結判定と保存先計算の入力。予約と dry-run の両方から作る。"""
+    key: BroadcastKey
+    source: tuple
+    rule: Rule
+    title: str
+    pfm: str
+
+
+def item_series_key(it: Item, s: Settings) -> str:
+    return make_series_key(it.rule.series_key or it.title, s.key_strip_regex)
+
+
+def group_items(items: list[Item], s: Settings) -> list[list[Item]]:
+    """連結される放送のまとまり。1件だけのまとまりも含む。開始順。"""
+    buckets: dict[tuple, list[Item]] = {}
+    for it in items:
+        buckets.setdefault((it.source, it.key[0], item_series_key(it, s)), []).append(it)
+    gap_max = s.multi_part_max_gap_minutes * 60
+    groups: list[list[Item]] = []
+    for bucket in buckets.values():
+        bucket.sort(key=lambda it: it.key[1])
+        cur = [bucket[0]]
+        for it in bucket[1:]:
+            gap = (parse_time(it.key[1]) - parse_time(cur[-1].key[2])).total_seconds()
+            if 0 <= gap <= gap_max:
+                cur.append(it)
+            else:
+                groups.append(cur)
+                cur = [it]
+        groups.append(cur)
+    groups.sort(key=lambda g: (g[0].key[1], g[0].key[0]))
+    return groups
+
+
+def render_group(group: list[Item], s: Settings) -> dict:
+    """まとまりの保存先とタグ。最初の枠の情報で決める（現行版と同じ）。"""
+    first = group[0]
+    return render(first.rule.template, parse_time(first.key[1]), pfm=first.pfm, radiko_title=first.title,
+                  title_key=make_title_key(first.title, s.key_strip_regex), station=first.key[0])
+
+
+def items_from_entries(entries: dict[BroadcastKey, Entry]) -> list[Item]:
+    return [Item(key=e.key, source=e.source, rule=e.adopted,
+                 title=e.program.title if e.program else e.adopted.name,
+                 pfm=e.program.pfm if e.program else '')
+            for e in entries.values()]
+
+
+def items_from_reservations(reservations: list[Reservation], rules_by_id: dict[int, Rule]) -> list[Item]:
+    out = []
+    for r in reservations:
+        if r.snapshot is not None:
+            rule, source = Rule.from_dict(r.snapshot), ('snapshot', json.dumps(r.snapshot, sort_keys=True, ensure_ascii=False))
+        elif r.adopted_rule_id in rules_by_id:
+            rule, source = rules_by_id[r.adopted_rule_id], ('rule', r.adopted_rule_id)
+        else:
+            continue
+        out.append(Item(key=r.key, source=source, rule=rule, title=r.title, pfm=r.pfm))
+    return out
+
+
+# ---- 予約への反映 ----
+
+@dataclass
+class Impact:
+    added: list[BroadcastKey] = field(default_factory=list)
+    removed: list[BroadcastKey] = field(default_factory=list)
+    adopted_changed: list[tuple[BroadcastKey, int | None, int | None]] = field(default_factory=list)
+
+
+def impact(before: dict[BroadcastKey, Entry], after: dict[BroadcastKey, Entry],
+           existing: dict[BroadcastKey, Reservation]) -> Impact:
+    """ルール変更の影響。録音中・録音済み・失敗確定・取消済みの予約は変わらないので除く。"""
+    def open_(k):
+        r = existing.get(k)
+        return r is None or r.state == RES_SCHEDULED
+    out = Impact()
+    for k in sorted(set(after) - set(before)):
+        if open_(k):
+            out.added.append(k)
+    for k in sorted(set(before) - set(after)):
+        if open_(k):
+            out.removed.append(k)
+    for k in sorted(set(before) & set(after)):
+        if open_(k) and before[k].source != after[k].source:
+            out.adopted_changed.append((k, before[k].adopted_rule_id, after[k].adopted_rule_id))
+    return out
+
+
+def apply(entries: dict[BroadcastKey, Entry], existing: list[Reservation],
+          keep: dict[BroadcastKey, dict] | None = None) -> tuple[list[Reservation], list[Reservation]]:
+    """予約の集合を entries に合わせる。戻り値は (保存する予約, 削除する予約)。
+
+    keep: 由来がなくなっても残す予約と、そのとき予約側に記録するルールの写し。
+    録音中・録音済み・失敗確定の予約は変えない。
+    """
+    keep = keep or {}
+    by_key = {r.key: r for r in existing}
+    save, delete = [], []
+    for k, e in entries.items():
+        r = by_key.get(k)
+        if r is None:
+            r = Reservation(station=k[0], start=k[1], end=k[2])
+        elif r.state not in RES_OPEN_STATES:
+            continue
+        before = (r.rule_ids, r.snapshot, r.adopted_rule_id, r.title, r.pfm, r.img)
+        r.rule_ids = list(e.rule_ids)
+        r.snapshot = e.snapshot
+        r.adopted_rule_id = e.adopted_rule_id
+        if e.program:
+            r.title, r.pfm, r.img = e.program.title, e.program.pfm, e.program.img
+        if r.id is None or before != (r.rule_ids, r.snapshot, r.adopted_rule_id, r.title, r.pfm, r.img):
+            save.append(r)
+    for r in existing:
+        if r.key in entries or r.state not in RES_OPEN_STATES:
+            continue
+        if r.key in keep:
+            r.snapshot, r.rule_ids, r.adopted_rule_id = keep[r.key], [], None
+            save.append(r)
+        else:
+            delete.append(r)
+    return save, delete
+
+
+def now_str(now: datetime) -> str:
+    return now.strftime(TIME_FMT)

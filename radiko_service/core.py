@@ -1,0 +1,502 @@
+"""コアサービス。Web UI と MCP はこのクラスを HTTP API 経由で使う。"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import replace
+from datetime import datetime, timedelta
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+import requests
+
+from . import conditions, planner, templates
+from .config import Config
+from .db import Database
+from .models import (BroadcastKey, Program, Reservation, Rule, RES_CANCELLED, RES_DONE, RES_FAILED,
+                     RES_OPEN_STATES, RES_RECORDING, RES_SCHEDULED, TIME_FMT, parse_time)
+from .radiko_api import RadikoClient, apply_replace
+
+logger = logging.getLogger(__name__)
+
+
+class NotFound(LookupError):
+    pass
+
+
+class Invalid(ValueError):
+    pass
+
+
+def key_dict(k: BroadcastKey) -> dict:
+    return {'station': k[0], 'start': k[1], 'end': k[2]}
+
+
+class Service:
+    def __init__(self, cfg: Config, db: Database, client: RadikoClient | None = None,
+                 clock: Callable[[], datetime] | None = None):
+        self.cfg = cfg
+        self.db = db
+        self.client = client or RadikoClient(timeout=cfg.fetch.timeout_seconds)
+        tz = ZoneInfo(cfg.timezone)
+        self.clock = clock or (lambda: datetime.now(tz).replace(tzinfo=None))
+        self.settings = planner.Settings(
+            key_strip_regex=cfg.key_strip_regex,
+            timefree_days=cfg.recording.timefree_days,
+            deadline_margin_minutes=cfg.recording.deadline_margin_minutes,
+            start_delay_minutes=cfg.recording.start_delay_minutes,
+            multi_part_max_gap_minutes=cfg.recording.multi_part_max_gap_minutes,
+        )
+        # ルール変更と予約生成を直列にする
+        self.lock = threading.RLock()
+
+    def now(self) -> datetime:
+        return self.clock()
+
+    def now_str(self) -> str:
+        return self.now().strftime(TIME_FMT)
+
+    # ================= 番組表 =================
+
+    def refresh_stations(self) -> int:
+        rows = self.client.station_list()
+        self.db.upsert_stations(rows)
+        return len(rows)
+
+    def fetch_targets(self) -> list[str]:
+        if self.cfg.fetch.stations == 'all':
+            return [s['id'] for s in self.db.stations()]
+        return list(self.cfg.fetch.stations)
+
+    def fetch_programs(self, stations: list[str] | None = None, sleep: Callable[[float], None] = time.sleep) -> dict:
+        """番組表を取得して保存し、予約を作り直す。局ごとの失敗は他局を止めない。"""
+        started = self.now_str()
+        if not self.db.stations():
+            try:
+                self.refresh_stations()
+            except (requests.RequestException, ValueError) as e:
+                logger.error(f'局一覧の取得に失敗: {e}')
+        targets = stations if stations is not None else self.fetch_targets()
+        errors: dict[str, str] = {}
+        ok = 0
+        for i, st in enumerate(targets):
+            if i and self.cfg.fetch.request_interval_seconds:
+                sleep(self.cfg.fetch.request_interval_seconds)
+            try:
+                progs = self.client.weekly(st, {})
+            except Exception as e:  # noqa: BLE001 ネットワーク・XML 不正など、局単位で記録して続ける
+                logger.error(f'[{st}] 番組表取得エラー: {e}')
+                errors[st] = str(e)
+                continue
+            self.db.replace_station_programs(st, progs)
+            ok += 1
+        result = {'started_at': started, 'finished_at': self.now_str(), 'stations': len(targets),
+                  'ok': ok, 'errors': errors}
+        self.db.set_health('fetch', result)
+        if ok:
+            self.db.set_health('fetch_last_success', result['finished_at'])
+        self.regenerate()
+        return result
+
+    def _program(self, row) -> Program:
+        return Program(station=row['station'], start=row['start'], end=row['end'],
+                       title=apply_replace(row['raw_title'], self.cfg.title_replace), raw_title=row['raw_title'],
+                       pfm=row['pfm'], desc=row['desc'], info=row['info'], url=row['url'], img=row['img'],
+                       genre=row['genre'], ts_ng=row['ts_ng'])
+
+    def programs(self, where: str = '', params=()) -> list[Program]:
+        return [self._program(r) for r in self.db.program_rows(where, params)]
+
+    def program(self, key: BroadcastKey) -> Program | None:
+        found = self.programs('WHERE station = ? AND start = ? AND end = ?', key)
+        return found[0] if found else None
+
+    def guide(self, station: str, date: str) -> list[dict]:
+        """番組表（局・日付）。radiko と同じく 5 時で日付を区切る。"""
+        day = datetime.strptime(date, '%Y%m%d') + timedelta(hours=5)
+        lo, hi = day.strftime(TIME_FMT), (day + timedelta(days=1)).strftime(TIME_FMT)
+        progs = self.programs('WHERE station = ? AND end > ? AND start < ?', (station, lo, hi))
+        return self._with_reservation(progs)
+
+    def search(self, query: str = '', fields: list[str] | None = None, stations: list[str] | None = None,
+               condition: dict | None = None, limit: int = 200) -> list[dict]:
+        """番組検索。query は fields（既定: 番組名・出演者）への部分一致。condition は条件木。"""
+        if condition is not None:
+            self._validate_condition(condition)
+        fields = fields or ['title', 'pfm']
+        now = self.now_str()
+        out = []
+        for p in self.programs('WHERE end > ?', (self._window_start(),)):
+            if stations and p.station not in stations:
+                continue
+            if query and not any(conditions.match_text('contains', query, p.field(f)) for f in fields):
+                continue
+            if condition is not None and not conditions.evaluate(condition, p.field):
+                continue
+            out.append(p)
+        out.sort(key=lambda p: (p.end <= now, p.start, p.station))
+        return self._with_reservation(out[:limit])
+
+    def _window_start(self) -> str:
+        return (self.now() - timedelta(days=self.cfg.recording.timefree_days)).strftime(TIME_FMT)
+
+    def _with_reservation(self, progs: list[Program]) -> list[dict]:
+        res = {r.key: r for r in self.db.reservations()}
+        names = {r.id: r.name for r in self.db.rules()}
+        out = []
+        for p in progs:
+            d = p.to_dict()
+            r = res.get(p.key)
+            d['recordable'] = self.settings.deadline(p.start) > self.now()
+            d['reservation'] = None if r is None else {
+                'id': r.id, 'state': r.state, 'adopted_rule_id': r.adopted_rule_id,
+                'adopted_rule_name': names.get(r.adopted_rule_id) if r.snapshot is None else r.snapshot.get('name'),
+                'rule_ids': r.rule_ids, 'detached': r.snapshot is not None}
+            out.append(d)
+        return out
+
+    # ================= 予約生成 =================
+
+    def _plan(self, rules: list[Rule], reservations: list[Reservation]) -> dict[BroadcastKey, planner.Entry]:
+        return planner.plan(self.programs(), rules, reservations, self.now(), self.settings)
+
+    def regenerate(self, rules: list[Rule] | None = None, keep: dict[BroadcastKey, dict] | None = None) -> dict:
+        with self.lock:
+            existing = self.db.reservations()
+            entries = self._plan(rules if rules is not None else self.db.rules(), existing)
+            save, delete = planner.apply(entries, existing, keep)
+            now = self.now_str()
+            with self.db.tx():
+                for r in delete:
+                    self.db.delete_reservation(r.id)
+                for r in save:
+                    self.db.save_reservation(r, now)
+            self.db.set_health('regenerate', {'at': now, 'saved': len(save), 'deleted': len(delete),
+                                              'reservations': len(entries)})
+            return {'saved': len(save), 'deleted': len(delete)}
+
+    # ================= ルール =================
+
+    def _validate_condition(self, cond: dict) -> None:
+        try:
+            conditions.validate(cond)
+        except conditions.ConditionError as e:
+            raise Invalid(str(e)) from e
+
+    def _validate_rule(self, rule: Rule) -> None:
+        if not rule.name:
+            raise Invalid('name が必要')
+        self._validate_condition(rule.condition)
+        try:
+            templates.validate(rule.template)
+        except ValueError as e:
+            raise Invalid(str(e)) from e
+        if rule.active_from:
+            try:
+                parse_time(rule.active_from)
+            except ValueError as e:
+                raise Invalid('active_from は YYYYMMDDHHMMSS') from e
+        if not isinstance(rule.preferred_stations, list) or not all(isinstance(s, str) for s in rule.preferred_stations):
+            raise Invalid('preferred_stations は局コードのリスト')
+        if not isinstance(rule.priority, int):
+            raise Invalid('priority は整数')
+
+    def rule_from_input(self, data: dict, base: Rule | None = None) -> Rule:
+        data = {k: v for k, v in data.items() if k not in ('id', 'created_at', 'updated_at')}
+        try:
+            rule = replace(base, **data) if base else Rule.from_dict(data)
+        except (TypeError, ValueError) as e:
+            raise Invalid(str(e)) from e
+        self._validate_rule(rule)
+        return rule
+
+    def list_rules(self) -> list[dict]:
+        last = self.db.last_recorded()
+        counts: dict[int, int] = {}
+        nxt: dict[int, str] = {}
+        for r in self.db.reservations('WHERE state = ?', (RES_SCHEDULED,)):
+            if r.adopted_rule_id is not None:
+                counts[r.adopted_rule_id] = counts.get(r.adopted_rule_id, 0) + 1
+                nxt.setdefault(r.adopted_rule_id, r.start)
+        out = []
+        for rule in self.db.rules():
+            d = rule.to_dict()
+            d['description'] = conditions.describe(rule.condition)
+            d['last_recorded_at'] = last.get(rule.id, '')
+            d['upcoming_count'] = counts.get(rule.id, 0)
+            d['next_start'] = nxt.get(rule.id, '')
+            out.append(d)
+        return out
+
+    def get_rule(self, rule_id: int) -> Rule:
+        rule = self.db.rule(rule_id)
+        if rule is None:
+            raise NotFound(f'rule {rule_id}')
+        return rule
+
+    def dry_run(self, rule: Rule | None, replace_id: int | None = None, remove: bool = False) -> dict:
+        """ルールの追加・変更・削除を確定する前の結果。
+
+        rule: 追加または変更後のルール（削除なら None）。replace_id: 変更・削除の対象。
+        """
+        with self.lock:
+            current = self.db.rules()
+            if replace_id is not None and not any(r.id == replace_id for r in current):
+                raise NotFound(f'rule {replace_id}')
+            if rule is not None:
+                self._validate_rule(rule)
+                rule = replace(rule, id=replace_id if replace_id is not None else self._next_rule_id(current))
+            after_rules = [r for r in current if r.id != replace_id] + ([rule] if rule is not None and not remove else [])
+            after_rules.sort(key=lambda r: r.id)
+            existing_list = self.db.reservations()
+            existing = {r.key: r for r in existing_list}
+            before = self._plan(current, existing_list)
+            after = self._plan(after_rules, existing_list)
+            imp = planner.impact(before, after, existing)
+            programs = {p.key: p for p in self.programs()}
+            rule_names = {r.id: r.name for r in after_rules} | {r.id: r.name for r in current}
+            return {
+                'rule': rule.to_dict() if rule is not None else None,
+                'description': conditions.describe(rule.condition) if rule is not None else None,
+                'matches': self._match_report(rule, after, existing, programs, rule_names) if rule is not None else [],
+                'impact': {
+                    'added': [self._entry_brief(after[k], existing.get(k), rule_names) for k in imp.added],
+                    'removed': [self._entry_brief(before[k], existing.get(k), rule_names) for k in imp.removed],
+                    'adopted_changed': [
+                        {**self._entry_brief(after[k], existing.get(k), rule_names),
+                         'adopted_before': {'id': b, 'name': rule_names.get(b)},
+                         'adopted_after': {'id': a, 'name': rule_names.get(a)}}
+                        for k, b, a in imp.adopted_changed],
+                },
+                'duplicates': self._duplicates(after, programs),
+            }
+
+    def _next_rule_id(self, rules: list[Rule]) -> int:
+        rows = self.db.q("SELECT seq FROM sqlite_sequence WHERE name = 'rules'")
+        return max([r.id for r in rules] + [rows[0]['seq'] if rows else 0]) + 1
+
+    def _entry_brief(self, e: planner.Entry, res: Reservation | None, names: dict) -> dict:
+        p = e.program
+        return {**key_dict(e.key), 'title': p.title if p else (res.title if res else ''),
+                'reservation_id': res.id if res else None,
+                'adopted_rule': {'id': e.adopted_rule_id, 'name': e.adopted.name if e.adopted else None}}
+
+    def _match_report(self, rule: Rule, after: dict, existing: dict, programs: dict, names: dict) -> list[dict]:
+        """dry-run: このルールの一致一覧。保存先・連結・採用・局選択を添える。"""
+        now = self.now()
+        selected = planner.rule_matches(rule, list(programs.values()), now, self.settings)
+        selected_keys = {p.key for p in selected}
+        hits = [p for p in programs.values()
+                if (not rule.active_from or p.start >= rule.active_from)
+                and self.settings.deadline(p.start) > now
+                and conditions.evaluate(rule.condition, p.field)] if rule.enabled else []
+        groups = planner.group_items(planner.items_from_entries(after), self.settings)
+        group_of = {it.key: g for g in groups for it in g}
+        out = []
+        for p in sorted(hits, key=lambda p: (p.start, p.station)):
+            e = after.get(p.key)
+            res = existing.get(p.key)
+            d = {**key_dict(p.key), 'title': p.title, 'pfm': p.pfm, 'weekday': p.field('weekday'),
+                 'past': p.end <= now.strftime(TIME_FMT), 'ts_ng': p.ts_ng,
+                 'matched_by': [conditions.describe(l) for l in conditions.matched_leaves(rule.condition, p.field)],
+                 'state': res.state if res else None}
+            if p.key not in selected_keys:
+                d['status'] = 'station_not_selected'   # 同じ放送回を別局で録る
+                out.append(d)
+                continue
+            d['status'] = 'adopted' if e and e.adopted_rule_id == rule.id else 'other_rule_adopted'
+            d['adopted_rule'] = {'id': e.adopted_rule_id, 'name': e.adopted.name} if e else None
+            d['also_matched_by'] = [{'id': i, 'name': names.get(i)} for i in (e.rule_ids if e else []) if i != rule.id]
+            g = group_of.get(p.key)
+            if g:
+                tags = planner.render_group(g, self.settings)
+                d['output'] = {**tags, 'path': f"{tags['storage_dir']}/{tags['filename']}"}
+                d['concat'] = [key_dict(it.key) | {'title': it.title} for it in g] if len(g) > 1 else None
+                d['concat_head'] = g[0].key == p.key
+            out.append(d)
+        return out
+
+    def _duplicates(self, entries: dict, programs: dict) -> list[dict]:
+        """同じ放送回が複数局で予約されているもの（ルール間の競合）。"""
+        by_ep: dict[tuple, list] = {}
+        for k in entries:
+            p = programs.get(k)
+            if p:
+                by_ep.setdefault(planner.episode_key(p), []).append(entries[k])
+        return [{'title': programs[es[0].key].title, 'start': es[0].key[1], 'end': es[0].key[2],
+                 'stations': [{'station': e.key[0], 'adopted_rule': e.adopted.name} for e in es]}
+                for es in by_ep.values() if len(es) > 1]
+
+    def _keep_map(self, keep, rule_before: dict[int, Rule]) -> dict[BroadcastKey, dict]:
+        """「予約は残すがルールは変える」: 残す予約と、予約側に記録する変更前ルール。"""
+        if not keep:
+            return {}
+        out = {}
+        for r in self.db.reservations('WHERE state = ?', (RES_SCHEDULED,)):
+            if keep != 'all' and r.id not in set(keep):
+                continue
+            old = rule_before.get(r.adopted_rule_id) if r.snapshot is None else None
+            out[r.key] = old.to_dict() if old else r.snapshot
+        return {k: v for k, v in out.items() if v is not None}
+
+    def add_rule(self, rule: Rule) -> dict:
+        with self.lock:
+            self._validate_rule(rule)
+            rule_id = self.db.insert_rule(rule, self.now_str())
+            self.regenerate()
+            return self.db.rule(rule_id).to_dict()
+
+    def update_rule(self, rule_id: int, rule: Rule, keep=None) -> dict:
+        """keep: 由来がなくなる予約のうち残すもの（'all' または予約 id のリスト）。"""
+        with self.lock:
+            old = self.get_rule(rule_id)
+            rule = replace(rule, id=rule_id)
+            self._validate_rule(rule)
+            keep_map = self._keep_map(keep, {rule_id: old})
+            self.db.update_rule(rule, self.now_str())
+            self.regenerate(keep=keep_map)
+            return self.db.rule(rule_id).to_dict()
+
+    def remove_rule(self, rule_id: int, keep=None) -> dict:
+        with self.lock:
+            old = self.get_rule(rule_id)
+            keep_map = self._keep_map(keep, {rule_id: old})
+            self.db.delete_rule(rule_id)
+            result = self.regenerate(keep=keep_map)
+            return {'removed': rule_id, **result}
+
+    # ================= 予約 =================
+
+    def reserve_once(self, key: BroadcastKey, template: dict | None = None, name: str | None = None) -> dict:
+        """「この回だけ」。ルールの写しを予約側に持つ予約を作る。"""
+        with self.lock:
+            p = self.program(key)
+            if p is None:
+                raise NotFound('番組表にない放送')
+            if self.settings.deadline(p.start) <= self.now():
+                raise Invalid('タイムフリーの期限を過ぎている')
+            res = self.db.reservation_by_key(key)
+            if res is not None and res.state != RES_CANCELLED:
+                return self.reservation_dict(res)
+            snap = Rule(name=name or f'この回だけ: {p.title}',
+                        condition={'and': [{'field': 'station', 'op': 'exact', 'value': p.station},
+                                           {'field': 'title', 'op': 'exact', 'value': p.title}]},
+                        template=template or {})
+            self._validate_rule(snap)
+            if res is None:
+                res = Reservation(station=p.station, start=p.start, end=p.end, title=p.title, pfm=p.pfm, img=p.img)
+            res.state = RES_SCHEDULED
+            if not res.rule_ids:
+                res.snapshot = snap.to_dict()
+            self.db.save_reservation(res, self.now_str())
+            self.regenerate()
+            return self.reservation_dict(self.db.reservation_by_key(key))
+
+    def cancel(self, res_id: int) -> dict:
+        with self.lock:
+            r = self.db.reservation(res_id)
+            if r is None:
+                raise NotFound(f'reservation {res_id}')
+            if r.state != RES_SCHEDULED:
+                raise Invalid(f'取り消せるのは予約中のみ（現在: {r.state}）')
+            r.state = RES_CANCELLED
+            self.db.save_reservation(r, self.now_str())
+            return self.reservation_dict(r)
+
+    def restore(self, res_id: int) -> dict:
+        with self.lock:
+            r = self.db.reservation(res_id)
+            if r is None:
+                raise NotFound(f'reservation {res_id}')
+            if r.state != RES_CANCELLED:
+                raise Invalid('取り消した予約のみ戻せる')
+            r.state = RES_SCHEDULED
+            self.db.save_reservation(r, self.now_str())
+            return self.reservation_dict(r)
+
+    def reservation_dict(self, r: Reservation) -> dict:
+        d = r.to_dict()
+        rule = self.db.rule(r.adopted_rule_id) if r.adopted_rule_id is not None else None
+        d['adopted_rule_name'] = rule.name if rule else (r.snapshot or {}).get('name')
+        d['detached'] = r.snapshot is not None
+        d['record_at'] = self.settings.record_at(r.end).strftime(TIME_FMT)
+        d['deadline'] = self.settings.deadline(r.start).strftime(TIME_FMT)
+        return d
+
+    def jobs(self, states=(RES_SCHEDULED,)) -> list[dict]:
+        """録音ジョブ（連結まとまり）。予約は放送ごと、ジョブはファイルごと。"""
+        res = self.db.reservations(f'WHERE state IN ({",".join("?" * len(states))})', states)
+        rules = {r.id: r for r in self.db.rules()}
+        items = planner.items_from_reservations(res, rules)
+        by_key = {r.key: r for r in res}
+        out = []
+        for g in planner.group_items(items, self.settings):
+            parts = [by_key[it.key] for it in g]
+            tags = planner.render_group(g, self.settings)
+            out.append({'parts': parts, 'rule': g[0].rule, 'tags': tags,
+                        'record_at': self.settings.record_at(parts[-1].end),
+                        'deadline': self.settings.deadline(parts[0].start)})
+        return out
+
+    def upcoming(self, days: int | None = None, include_cancelled: bool = False) -> list[dict]:
+        states = (RES_SCHEDULED, RES_RECORDING, RES_CANCELLED) if include_cancelled else (RES_SCHEDULED, RES_RECORDING)
+        limit = (self.now() + timedelta(days=days)).strftime(TIME_FMT) if days else None
+        out = []
+        for j in self.jobs(states):
+            first = j['parts'][0]
+            if limit and first.start > limit:
+                continue
+            out.append({
+                **key_dict((first.station, first.start, j['parts'][-1].end)),
+                'title': first.title, 'pfm': first.pfm,
+                'state': first.state,
+                'rule': {'id': j['rule'].id, 'name': j['rule'].name},
+                'detached': first.snapshot is not None,
+                'output': {**j['tags'], 'path': f"{j['tags']['storage_dir']}/{j['tags']['filename']}"},
+                'record_at': j['record_at'].strftime(TIME_FMT),
+                'deadline': j['deadline'].strftime(TIME_FMT),
+                'attempts': first.attempts, 'last_error': first.last_error, 'next_attempt_at': first.next_attempt_at,
+                'parts': [self.reservation_dict(p) for p in j['parts']],
+            })
+        return out
+
+    # ================= 履歴・健全性 =================
+
+    def history(self, **kw) -> list[dict]:
+        return self.db.history(**kw)
+
+    def purge_history(self) -> int:
+        before = (self.now() - timedelta(days=self.cfg.history.retention_days)).strftime(TIME_FMT)
+        return self.db.purge_history(before)
+
+    def health(self) -> dict:
+        h = self.db.health()
+        now = self.now()
+        last = h.get('fetch_last_success')
+        fetch_ok = bool(last) and parse_time(last) > now - timedelta(minutes=self.cfg.fetch.interval_minutes * 2 + 30)
+        beat = h.get('scheduler_heartbeat')
+        sched_ok = bool(beat) and parse_time(beat) > now - timedelta(seconds=self.cfg.scheduler_interval_seconds * 5)
+        counts = {s: 0 for s in (RES_SCHEDULED, RES_RECORDING, RES_DONE, RES_FAILED, RES_CANCELLED)}
+        for r in self.db.q('SELECT state, COUNT(*) AS n FROM reservations GROUP BY state'):
+            counts[r['state']] = r['n']
+        stale = []
+        last_rec = self.db.last_recorded()
+        for rule in self.db.rules():
+            if rule.enabled and not counts_for(rule.id, self.db) and rule.id in last_rec \
+                    and parse_time(last_rec[rule.id]) < now - timedelta(days=14):
+                stale.append({'id': rule.id, 'name': rule.name, 'last_recorded_at': last_rec[rule.id]})
+        return {
+            'now': now.strftime(TIME_FMT),
+            'fetch': {'ok': fetch_ok, 'last_success': last, 'last': h.get('fetch')},
+            'scheduler': {'ok': sched_ok, 'heartbeat': beat, 'last_error': h.get('scheduler_error')},
+            'regenerate': h.get('regenerate'),
+            'reservations': counts,
+            'programs': self.db.q('SELECT COUNT(*) AS n FROM programs')[0]['n'],
+            'stale_rules': stale,
+        }
+
+
+def counts_for(rule_id: int, db: Database) -> int:
+    return db.q("SELECT COUNT(*) AS n FROM reservation_rules rr JOIN reservations r ON r.id = rr.reservation_id"
+                " WHERE rr.rule_id = ? AND r.state = 'scheduled'", (rule_id,))[0]['n']

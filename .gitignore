@@ -13,3 +13,7 @@ log/
 config.yaml
 radio.yaml
 logger.yaml
+
+# 発展版（常駐サービス）
+service.yaml
+service_data/

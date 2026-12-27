@@ -1,0 +1,43 @@
+"""文字列の正規化。
+
+現行版 radiko.normalize_text と同じ規則を持つ（現行版に依存しないよう複製している）。
+"""
+import re
+import unicodedata
+
+import jaconv
+
+_SYMBOLS = re.compile(r'[!！?？・･:：\-ー~〜_/／\(\)\[\]【】「」『』<>＜＞☆★♪＊*\.、。,]')
+
+
+def normalize(text: str) -> str:
+    """一致判定用の正規化。全角半角・大小文字・空白・一部記号の差を消す。"""
+    if not text:
+        return ''
+    text = unicodedata.normalize('NFKC', text)
+    text = jaconv.z2h(text, kana=False, ascii=True, digit=True)
+    text = text.lower()
+    text = re.sub(r'\s+', '', text)
+    return _SYMBOLS.sub('', text)
+
+
+def episode_title(text: str) -> str:
+    """同一放送回の判定用。語や回数は消さず、表記差だけを消す（現行版と同じ）。"""
+    text = unicodedata.normalize('NFKC', text or '').casefold()
+    return re.sub(r'[\s!！?？・･:：～〜()\[\]【】「」『』]', '', text)
+
+
+def strip_suffixes(text: str, patterns: list[str]) -> str:
+    for pattern in patterns:
+        text = re.sub(pattern, '', text)
+    return text
+
+
+def title_key(title: str, patterns: list[str]) -> str:
+    """ファイル名などに使う番組キー（現行版 _title_key と同じ）。"""
+    return strip_suffixes(jaconv.z2h(title, kana=False, ascii=True, digit=True), patterns)
+
+
+def series_key(title: str, patterns: list[str]) -> str:
+    """連結判定に使う同一番組キー（現行版 _series_key と同じ）。"""
+    return strip_suffixes(normalize(title), patterns)

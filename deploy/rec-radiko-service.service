@@ -1,0 +1,18 @@
+# 発展版サービスの systemd ユニット例（専用 LXC 内で使う想定）。
+# パスとユーザーは環境に合わせて書き換える。認証情報は EnvironmentFile に置く（リポジトリに入れない）。
+[Unit]
+Description=rec_radiko_pg service (radiko 録音サービス)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=radiko
+WorkingDirectory=/opt/rec_radiko_pg
+EnvironmentFile=-/etc/rec-radiko/env
+ExecStart=/opt/rec_radiko_pg/.venv/bin/python -m radiko_service -c /opt/rec_radiko_pg/service.yaml serve
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

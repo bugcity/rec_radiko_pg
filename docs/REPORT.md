@@ -4,6 +4,27 @@
 
 形式:
 
+## 2026-12-27 段階6: 移行スクリプトと並行運用確認
+
+- やったこと:
+  - `migrate.py`:
+    - `convert`: radio.yaml → ルール（純関数）。決め打ち → AND(局, 番組名[別名の OR], 曜日)、演算子は title_match_mode、テンプレートと series_key はそのまま、priority 10。ワード → AND(局の OR, ワードごとに 番組名 OR 出演者)、priority 0。preferred_station_by_word は優先局ごとにルールを分けて preferred_stations に入れる。key_strip_regex / replace は service.yaml 用に表示。active_from は既定で変換時刻、`--last-record-at` で決め打ちルールは現行の最終録音の1秒後から。
+    - `import`: HTTP API 経由で各ルールを dry-run して表示。`--apply` で追加（同名ルールがあれば二重取り込み防止で中止）。
+    - `compare`: 現行版のロジック（現行の `radiko` / `latest` モジュールを読むだけ）で計算した予約予定と、サービスの予約予定を (局, 開始) で突き合わせ、終了・枠数・保存先の差を出す。
+    - `compare-files`: 両方の storage の m4a を相対パスで比べる（録音結果の比較）。
+  - `docs/SERVICE.md`（セットアップ、MCP 設定、移行と並行運用の手順、既知の差）、`deploy/rec-radiko-service.service`（systemd ユニット例）。
+- テスト結果:
+  - `uv run pytest -q tests_service` → `63 passed`（移行: radio.sample.yaml 全件の変換と検証、優先局の分割、last_record_at、取り込み（dry-run / apply / 二重取り込み防止）、偽の番組表で現行ロジックとサービスの予約予定が一致すること、compare-files）
+  - 現行版: `uv run pytest -q test_radiko.py` → `44 passed`。現行版のファイル（rec_radiko_pg.py / .sh、radiko、config_loader、gmail、latest、各 sample、README、既存テスト）はブランチ起点 199bffc から差分なし（`git diff --stat 199bffc -- …` が空）。
+  - 実データでの並行比較（手動、一時ディレクトリ）: radio.sample.yaml を変換して一時サービス（9 局、4,361 番組）に `import --apply`（28 ルール）、`compare --days 7` の結果は「一致 23 / 内容差 1 / 現行のみ 2 / サービスのみ 9」。
+    - 内容差 1: 番組名の `/` を `／` に置換（現行は意図しないサブディレクトリができる）。意図した差。
+    - 現行のみ 2 / サービスのみのうち 2: 同時刻・同名の「日本住宅ローン GO!GO!家族」を、現行は RADIOBERRY、サービスは FMT で録る（優先局なしの局選択。サービスは局コード順、現行は実行ごとに決まらない）。録る件数は同じ。
+    - サービスのみの残り 7: 現行の「同日・同一ワードで最長1件」がないため（QUESTIONS に具体例を追記）。
+- 未実施:
+  - 実際の並行運用（専用 LXC での数日間の常駐、録音結果の比較）。置き場所（E495 上の LXC）が用意されてからになる。手順は `docs/SERVICE.md`。
+  - メール・Slack の実送信、実際の AI エージェント（Muse 等）からの MCP 利用。
+- 残件: QUESTIONS の未回答 3 件（同日1件の重複排除、新規ルールの過去分、MCP の単発予約）。回答に応じて対応する。
+
 ## 2026-12-27 段階5: skill 同梱
 
 - やったこと:

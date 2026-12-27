@@ -1,0 +1,277 @@
+"""現行 radio.yaml をサービスのルールへ移す。並行運用の比較も行う。
+
+  python -m radiko_service.migrate convert radio.yaml            # ルールに変換して表示（何も書き込まない）
+  python -m radiko_service.migrate import  radio.yaml [--apply]  # サービスに dry-run（--apply で追加）
+  python -m radiko_service.migrate compare radio.yaml            # 現行版とサービスの予約予定を比べる
+  python -m radiko_service.migrate compare-files 現行storage サービスstorage --since YYYYMMDD
+
+写し方（PLAN の決定どおり）:
+  番組決め打ち  → AND(局, 番組名[radiko_title と radiko_aliases の OR], 曜日)。演算子は title_match_mode。
+                  保存先・タグはそのまま。series_key は連結キーへ。priority 10（現行は決め打ちがワードに優先）。
+  ワード検索    → AND(局の OR, ワードごとに 番組名 OR 出演者)。演算子は words_by_mode のキー。priority 0。
+  preferred_station_by_word → 条件ではなく局選択。優先局が同じワードごとにルールを分け、preferred_stations に入れる。
+  key_strip_regex / replace → サービスの設定（service.yaml の key_strip_regex / title_replace）。変換結果に表示する。
+  active_from   → 既定は変換時刻（今後の放送だけ）。--last-record-at を渡すと、決め打ちルールは
+                  last_record_at.yaml の最終録音より後から。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import httpx
+import yaml
+
+from .config import DEFAULT_KEY_STRIP_REGEX
+from .models import TIME_FMT, parse_time
+from .text import series_key as make_series_key
+
+WEEKDAY = {'月曜日': '月', '火曜日': '火', '水曜日': '水', '木曜日': '木', '金曜日': '金', '土曜日': '土', '日曜日': '日'}
+
+
+def _or(nodes: list[dict]) -> dict:
+    return nodes[0] if len(nodes) == 1 else {'or': nodes}
+
+
+def _and(nodes: list[dict]) -> dict:
+    return nodes[0] if len(nodes) == 1 else {'and': nodes}
+
+
+def global_settings(radio: list[dict]) -> dict:
+    """現行版と同じ規則で共通設定を拾う（最初の key_strip_regex、最初のワードルールの replace）。"""
+    key_strip = next((cf['key_strip_regex'] for cf in radio if 'key_strip_regex' in cf), list(DEFAULT_KEY_STRIP_REGEX))
+    replace = {}
+    for cf in radio:
+        if 'words_by_mode' in cf:
+            replace = cf.get('replace', {}) or {}
+            break
+    return {'key_strip_regex': key_strip, 'title_replace': replace}
+
+
+def _word_leaves(words_by_mode: dict, only: set[str] | None = None) -> list[dict]:
+    out = []
+    for mode, words in words_by_mode.items():
+        for w in words:
+            if only is not None and w not in only:
+                continue
+            out += [{'field': 'title', 'op': mode, 'value': str(w)}, {'field': 'pfm', 'op': mode, 'value': str(w)}]
+    return out
+
+
+def convert(radio: list[dict], now: str, last_record_at: dict | None = None) -> tuple[list[dict], list[str]]:
+    """radio.yaml をルール（API に渡す dict）のリストにする。戻り値は (ルール, 注意書き)。"""
+    settings = global_settings(radio)
+    # 現行版は正規化した連結キーで記録している。表記の差で引き損ねないよう同じ規則で正規化して引く
+    latest = {make_series_key(str(k), settings['key_strip_regex']): str(v) for k, v in (last_record_at or {}).items()}
+    rules, notes = [], []
+    for i, cf in enumerate(radio):
+        if 'words_by_mode' in cf:
+            stations = cf.get('stations', [])
+            prefs: dict[str, list[str]] = {}
+            for word, st in (cf.get('preferred_station_by_word') or {}).items():
+                if st not in stations:
+                    notes.append(f'#{i}: 優先局 {st} が stations にない（現行版と同じく優先局として扱う）')
+                prefs.setdefault(st, []).append(word)
+            st_cond = _or([{'field': 'station', 'op': 'exact', 'value': s} for s in stations])
+            preferred_words = {w for ws in prefs.values() for w in ws}
+            all_words = {str(w) for ws in cf['words_by_mode'].values() for w in ws}
+            groups = [(sorted(all_words - preferred_words), [])] + [(sorted(ws), [st]) for st, ws in sorted(prefs.items())]
+            for words, pref in groups:
+                if not words:
+                    continue
+                leaves = _word_leaves(cf['words_by_mode'], set(words))
+                name = 'ワード: ' + '、'.join(words[:3]) + (f' ほか{len(words) - 3}語' if len(words) > 3 else '')
+                if pref:
+                    name += f'（{pref[0]} 優先）'
+                rules.append({'name': name, 'condition': _and([st_cond, _or(leaves)]), 'template': {},
+                              'series_key': '', 'preferred_stations': pref, 'priority': 0, 'active_from': now})
+            continue
+        if 'station' not in cf:
+            notes.append(f'#{i}: words_by_mode も station もないので移さない')
+            continue
+        mode = cf.get('title_match_mode', 'prefix')
+        titles = [cf['radiko_title']] + list(cf.get('radiko_aliases', []))
+        nodes = [{'field': 'station', 'op': 'exact', 'value': cf['station']},
+                 _or([{'field': 'title', 'op': mode, 'value': str(t)} for t in titles])]
+        if 'radiko_dayw' in cf:
+            if cf['radiko_dayw'] not in WEEKDAY:
+                notes.append(f'#{i}: radiko_dayw {cf["radiko_dayw"]!r} を解釈できない')
+            else:
+                nodes.append({'field': 'weekday', 'op': 'exact', 'value': WEEKDAY[cf['radiko_dayw']]})
+        series = str(cf.get('series_key', cf['radiko_title']))
+        active_from = now
+        key = make_series_key(series, settings['key_strip_regex'])
+        if key in latest:
+            active_from = (parse_time(latest[key]) + timedelta(seconds=1)).strftime(TIME_FMT)
+        rules.append({
+            'name': str(cf['radiko_title']),
+            'condition': _and(nodes),
+            'template': {k: str(cf[k]) for k in ('artist', 'album', 'title', 'filename', 'storage_dir') if k in cf},
+            'series_key': series, 'preferred_stations': [], 'priority': 10, 'active_from': active_from,
+        })
+    return rules, notes
+
+
+# ---------------- HTTP ----------------
+
+def client(url: str, token: str | None) -> httpx.Client:
+    headers = {'Authorization': f'Bearer {token}'} if token else {}
+    return httpx.Client(base_url=url, headers=headers, timeout=120)
+
+
+def call(c: httpx.Client, method: str, path: str, **kw):
+    r = c.request(method, path, **kw)
+    if r.status_code >= 400:
+        raise SystemExit(f'{method} {path}: {r.status_code} {r.text}')
+    return r.json()
+
+
+def do_import(c: httpx.Client, rules: list[dict], apply: bool, out=sys.stdout) -> int:
+    existing = {r['name'] for r in call(c, 'GET', '/api/rules')}
+    dup = [r['name'] for r in rules if r['name'] in existing]
+    if dup and apply:
+        print(f'同名のルールがすでにある（二重取り込み防止のため中止）: {dup}', file=out)
+        return 1
+    for r in rules:
+        d = call(c, 'POST', '/api/rules/dry-run', json={'rule': r})
+        adopted = [m for m in d['matches'] if m['status'] == 'adopted']
+        print(f'- {r["name"]}: 一致 {len(d["matches"])} / このルールで録る {len(adopted)}', file=out)
+        for m in adopted[:3]:
+            print(f'    {m["start"][:8]} {m["start"][8:12]} [{m["station"]}] {m["title"]} -> {m["output"]["path"]}', file=out)
+    if apply:
+        for r in rules:
+            call(c, 'POST', '/api/rules', json={'rule': r})
+        print(f'{len(rules)} 件のルールを追加した', file=out)
+    else:
+        print('（dry-run のみ。追加するには --apply）', file=out)
+    return 0
+
+
+# ---------------- 並行運用の比較 ----------------
+
+def current_upcoming(radio: list[dict], last_record_at: Path | None, now: datetime, days: int) -> tuple[dict, list]:
+    """現行版のロジックで予約予定を作る（現行版のモジュールを読むだけで、動作は変えない）。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from latest import Latest   # 現行版
+    from radiko import Radiko   # 現行版
+    rad = Radiko(Path('rec.sh'), '', '', Path('/tmp'), Path('.'))
+    programs = rad.get_programs(radio)
+    latest = Latest(last_record_at or Path('/nonexistent/last_record_at.yaml'))
+    now_s, limit = now.strftime(TIME_FMT), (now + timedelta(days=days)).strftime(TIME_FMT)
+    out = {}
+    for program in programs.values():
+        parts = program if isinstance(program, list) else [program]
+        first, last = parts[0], parts[-1]
+        if not (now_s < first.start_time <= limit) or first.start_time <= latest.get(first):
+            continue
+        out[(first.station, first.start_time)] = {
+            'end': last.end_time, 'title': first.radiko_title, 'parts': len(parts),
+            'path': f'{first.storage_dir}/{first.filename}', 'by': first.found_by}
+    return out, rad.fetch_errors
+
+
+def service_upcoming(c: httpx.Client, now: datetime, days: int) -> dict:
+    now_s, limit = now.strftime(TIME_FMT), (now + timedelta(days=days)).strftime(TIME_FMT)
+    out = {}
+    for u in call(c, 'GET', '/api/upcoming'):
+        if now_s < u['start'] <= limit:
+            out[(u['station'], u['start'])] = {'end': u['end'], 'title': u['title'], 'parts': len(u['parts']),
+                                               'path': u['output']['path'], 'by': u['rule']['name']}
+    return out
+
+
+def compare(cur: dict, svc: dict, out=sys.stdout) -> dict:
+    both = sorted(set(cur) & set(svc))
+    only_cur = sorted(set(cur) - set(svc))
+    only_svc = sorted(set(svc) - set(cur))
+    diff = [k for k in both if (cur[k]['end'], cur[k]['parts'], cur[k]['path']) != (svc[k]['end'], svc[k]['parts'], svc[k]['path'])]
+
+    def line(k, d):
+        return f'  {k[1][:8]} {k[1][8:12]}-{d["end"][8:12]} [{k[0]}] {d["title"]} ({d["parts"]}枠) -> {d["path"]}  <{d["by"]}>'
+    print(f'一致 {len(both) - len(diff)} / 内容差 {len(diff)} / 現行のみ {len(only_cur)} / サービスのみ {len(only_svc)}', file=out)
+    if diff:
+        print('内容差（上: 現行、下: サービス）:', file=out)
+        for k in diff:
+            print(line(k, cur[k]), file=out)
+            print(line(k, svc[k]), file=out)
+    if only_cur:
+        print('現行のみ:', file=out)
+        for k in only_cur:
+            print(line(k, cur[k]), file=out)
+    if only_svc:
+        print('サービスのみ:', file=out)
+        for k in only_svc:
+            print(line(k, svc[k]), file=out)
+    return {'match': len(both) - len(diff), 'diff': diff, 'only_current': only_cur, 'only_service': only_svc}
+
+
+def compare_files(cur_dir: Path, svc_dir: Path, since: str, out=sys.stdout) -> dict:
+    """録音結果の比較。since 以降に作られた m4a の相対パスを比べる。"""
+    t = datetime.strptime(since, '%Y%m%d').timestamp()
+
+    def files(d):
+        return {str(p.relative_to(d)): p.stat().st_size for p in d.rglob('*.m4a') if p.stat().st_mtime >= t}
+    a, b = files(cur_dir), files(svc_dir)
+    only_a, only_b = sorted(set(a) - set(b)), sorted(set(b) - set(a))
+    print(f'両方 {len(set(a) & set(b))} / 現行のみ {len(only_a)} / サービスのみ {len(only_b)}', file=out)
+    for p in only_a:
+        print(f'  現行のみ: {p}', file=out)
+    for p in only_b:
+        print(f'  サービスのみ: {p}', file=out)
+    return {'both': sorted(set(a) & set(b)), 'only_current': only_a, 'only_service': only_b}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog='radiko_service.migrate')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    for name in ('convert', 'import', 'compare'):
+        p = sub.add_parser(name)
+        p.add_argument('radio_yaml', type=Path)
+        p.add_argument('--last-record-at', type=Path)
+        p.add_argument('--url', default='http://127.0.0.1:8765')
+        p.add_argument('--token')
+        if name == 'import':
+            p.add_argument('--apply', action='store_true')
+        if name == 'compare':
+            p.add_argument('--days', type=int, default=7)
+    p = sub.add_parser('compare-files')
+    p.add_argument('current_storage', type=Path)
+    p.add_argument('service_storage', type=Path)
+    p.add_argument('--since', required=True)
+    args = ap.parse_args(argv)
+
+    if args.cmd == 'compare-files':
+        compare_files(args.current_storage, args.service_storage, args.since)
+        return 0
+    radio = yaml.safe_load(args.radio_yaml.read_text(encoding='utf-8')) or []
+    last = yaml.safe_load(args.last_record_at.read_text(encoding='utf-8')) if args.last_record_at else None
+    now = datetime.now()
+    if args.cmd == 'convert':
+        rules, notes = convert(radio, now.strftime(TIME_FMT), last)
+        print('# service.yaml に入れる共通設定')
+        print(yaml.safe_dump(global_settings(radio), allow_unicode=True, sort_keys=False))
+        print('# ルール')
+        print(json.dumps(rules, ensure_ascii=False, indent=2))
+        for n in notes:
+            print('注意:', n, file=sys.stderr)
+        return 0
+    c = client(args.url, args.token)
+    if args.cmd == 'import':
+        rules, notes = convert(radio, now.strftime(TIME_FMT), last)
+        for n in notes:
+            print('注意:', n)
+        return do_import(c, rules, args.apply)
+    meta = call(c, 'GET', '/api/meta')
+    snow = parse_time(meta['now'])
+    cur, errors = current_upcoming(radio, args.last_record_at, snow, args.days)
+    for e in errors:
+        print('現行版の番組表取得エラー:', e)
+    compare(cur, service_upcoming(c, snow, args.days))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

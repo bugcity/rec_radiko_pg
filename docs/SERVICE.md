@@ -1,0 +1,81 @@
+# 発展版（常駐サービス）の使い方
+
+現行版（cron + `rec_radiko_pg.py` + `radio.yaml`）とは別系統。現行版はそのまま動く。
+計画と決定事項は `docs/PLAN.md`、実装の経過は `docs/REPORT.md`。
+
+## 構成
+
+- `radiko_service/` コアサービス（番組表取得・ルール・予約・録音・履歴・通知）と HTTP API、Web UI（`web/`）
+- `radiko_service/mcp_server.py` MCP サーバー（HTTP API のクライアント）
+- `skills/rec-radiko/SKILL.md` AI エージェント向けの手順書
+- `radiko_service/migrate.py` 現行 radio.yaml の取り込みと並行運用の比較
+- 状態はすべて SQLite（`db_path`）。Web UI と MCP は状態を持たない。
+
+## セットアップ
+
+```bash
+uv sync --group service
+cp service.sample.yaml service.yaml   # .gitignore 済み
+# service.yaml を編集（storage_dir, rec_radiko_ts_sh, favorites, notify など）
+uv run python -m radiko_service -c service.yaml fetch      # 局一覧と番組表を取得
+uv run python -m radiko_service -c service.yaml serve      # スケジューラ + Web UI / API
+```
+
+Web UI: `http://<LXC のアドレス>:8765/`。LAN 内（`server.allow_networks`）以外からの接続は拒否する。
+外からの経路は利用者が用意する（このサービスは LAN 外への公開を前提にしない）。
+`server.api_token` を設定すると API にトークンが必要になる（UI は初回に入力を求める）。
+
+認証情報は環境変数で渡せる: `RADIKO_EMAIL` `RADIKO_PW` `SMTP_PASSWORD` `SLACK_WEBHOOK_URL` `API_TOKEN`。
+systemd で常駐させる例は `deploy/rec-radiko-service.service`（認証情報は `EnvironmentFile` に置く）。
+
+CLI:
+
+| コマンド | 内容 |
+|---|---|
+| `serve` | 常駐（スケジューラ + Web UI / API） |
+| `fetch` | 番組表を取得して予約を作り直す |
+| `upcoming --days 7` | 予約予定 |
+| `run-due` | 実行時刻を過ぎた録音を実行 |
+| `health` | 健全性 |
+
+## MCP
+
+```json
+{
+  "mcpServers": {
+    "rec-radiko": {
+      "command": "/opt/rec_radiko_pg/.venv/bin/python",
+      "args": ["-m", "radiko_service.mcp_server"],
+      "cwd": "/opt/rec_radiko_pg",
+      "env": { "RADIKO_SERVICE_URL": "http://<LXC のアドレス>:8765" }
+    }
+  }
+}
+```
+
+`api_token` を設定しているなら `env` に `API_TOKEN` を足す。手順は `skills/rec-radiko/SKILL.md`。
+
+## 録音の流れ
+
+- 予約は放送（局・開始・終了）ごと。連続する枠（10 分以内、同じ採用ルール・局・連結キー）は1ファイルに連結する。
+- 録音は放送終了の `start_delay_minutes` 分後にタイムフリーで行う（リアルタイム録音はしない）。
+- 失敗したら `retry_intervals_minutes` の間隔で再試行し、聴取期限（開始 + `timefree_days` − `deadline_margin_minutes`）を過ぎたら失敗として通知し、履歴に理由を残す。
+- 既存の録音ファイルは上書きしない（同名なら `_{局}_{開始}` を付ける）。
+
+## 移行と並行運用
+
+1. 共通設定を確認する: `uv run python -m radiko_service.migrate convert radio.yaml`
+   先頭に出る `key_strip_regex` と `title_replace` を service.yaml に写す。
+2. 並行運用中は **storage_dir を現行版と別にする**（同じにすると同名ファイルに局と時刻が付いた別ファイルができる）。
+3. dry-run で取り込み内容を見る: `uv run python -m radiko_service.migrate import radio.yaml --url http://<LXC>:8765`
+   追加する: `... import radio.yaml --apply`（同名ルールがあれば中止する）。
+   `--last-record-at last_record_at.yaml` を付けると、決め打ちルールは現行の最終録音より後の放送から予約する（既定は取り込み時刻以降）。
+4. 予約予定を比べる（現行版のロジックで計算した予定とサービスの予定）:
+   `uv run python -m radiko_service.migrate compare radio.yaml --url http://<LXC>:8765 --days 7`
+5. 録音結果を比べる: `uv run python -m radiko_service.migrate compare-files <現行storage> <サービスstorage> --since YYYYMMDD`
+6. 差が説明できるものだけになったら、現行の cron を止めて切り替える。
+
+既知の差（`docs/REPORT.md` の段階6と `docs/QUESTIONS.md` 参照）:
+- 現行は「同じ日・同じワード（番組）で最長1件」に絞る。サービスは放送ごとに予約し、同じ放送回（番組名・開始・終了が同じ）が複数局にあるときだけ1局に絞る。
+- 番組名に含まれる `/` は、サービスでは `／` に置き換える（現行は意図しない階層ができる）。
+- 同じ放送回の局選択で優先局がないとき、サービスは局コード順で選ぶ（現行は実行ごとに決まらない）。

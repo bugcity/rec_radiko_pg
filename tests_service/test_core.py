@@ -316,3 +316,17 @@ def test_search(tmp_path):
     svc.fetch_programs()
     assert {(p['station']) for p in svc.search('三四郎')} == {'LFR', 'OBC'}
     assert [p['title'] for p in svc.search('', condition=contains('オードリー'))] == ['オードリーのオールナイトニッポン']
+
+
+def test_sample_config_loads_and_env_overrides(tmp_path):
+    from pathlib import Path
+    from radiko_service import config
+    sample = Path(__file__).resolve().parent.parent / 'service.sample.yaml'
+    cfg = config.load(sample, env={'RADIKO_PW': 'pw', 'SLACK_WEBHOOK_URL': 'https://hooks.example/x'})
+    assert cfg.radiko_pw == 'pw' and cfg.notify.slack.webhook_url == 'https://hooks.example/x'
+    assert cfg.db_path.is_absolute() and cfg.recording.retry_intervals_minutes == [10, 30, 60, 180, 360]
+    assert cfg.favorites == ['LFR', 'TBS', 'QRR']
+    bad = tmp_path / 'bad.yaml'
+    bad.write_text('fetch: {unknown: 1}\n')
+    with pytest.raises(ValueError):
+        config.load(bad, env={})

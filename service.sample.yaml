@@ -1,0 +1,68 @@
+# 発展版（常駐サービス）の設定。service.yaml にコピーして使う（service.yaml は .gitignore 済み）。
+# 認証情報は環境変数でも渡せる（環境変数が優先）:
+#   RADIKO_EMAIL / RADIKO_PW / SMTP_PASSWORD / SLACK_WEBHOOK_URL / API_TOKEN
+# 相対パスはこのファイルの置き場所から解決する。
+
+db_path: ./service_data/service.db
+storage_dir: ./storage
+tmp_dir: ./service_data/tmp
+rec_radiko_ts_sh: ../rec_radiko_ts/rec_radiko_ts.sh
+radiko_email:
+radiko_pw:
+timezone: Asia/Tokyo
+scheduler_interval_seconds: 60
+
+# Web UI の番組表で既定表示する局
+favorites: [LFR, TBS, QRR]
+
+# 連結キー・番組キーを作るとき末尾から除く正規表現（現行 key_strip_regex と同じ）
+key_strip_regex:
+  - 第?\d+回$
+  - \d+時台$
+  - エンディング$
+
+# 番組名の置換（現行 replace と同じ。番組表の表示・一致判定・ファイル名に効く）
+title_replace: {}
+
+fetch:
+  stations: all            # all または局コードのリスト
+  interval_minutes: 360
+  request_interval_seconds: 0.5
+  timeout_seconds: 30
+
+recording:
+  start_delay_minutes: 5   # 放送終了から何分後に録音するか（タイムフリー）
+  timefree_days: 7
+  deadline_margin_minutes: 60
+  retry_intervals_minutes: [10, 30, 60, 180, 360]   # 最後の値を繰り返す
+  timeout_minutes: 45
+  multi_part_max_gap_minutes: 10
+
+history:
+  retention_days: 365
+
+notify:
+  method: none             # none / email / slack
+  on_success: false        # 録音成功も通知するか（失敗は常に通知）
+  email:
+    smtp_host: smtp.gmail.com
+    smtp_port: 587
+    sender:
+    password:
+    receiver:
+  slack:
+    webhook_url:
+
+server:
+  host: 0.0.0.0
+  port: 8765
+  api_token:               # 空なら認証なし。設定すると API に Bearer トークンが必要
+  # 接続を受け付ける送信元。LAN 内のみ（既定はプライベートアドレス）
+  allow_networks:
+    - '127.0.0.0/8'
+    - '10.0.0.0/8'
+    - '172.16.0.0/12'
+    - '192.168.0.0/16'
+    - '::1/128'
+    - 'fc00::/7'
+    - 'fe80::/10'

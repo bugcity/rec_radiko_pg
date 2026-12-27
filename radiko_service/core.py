@@ -16,7 +16,9 @@ from .config import Config
 from .db import Database
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_CANCELLED, RES_DONE, RES_FAILED,
                      RES_OPEN_STATES, RES_RECORDING, RES_SCHEDULED, TIME_FMT, parse_time)
+from .notifier import Notifier
 from .radiko_api import RadikoClient, apply_replace
+from .recorder import Recorder, RecordError
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +37,10 @@ def key_dict(k: BroadcastKey) -> dict:
 
 class Service:
     def __init__(self, cfg: Config, db: Database, client: RadikoClient | None = None,
-                 clock: Callable[[], datetime] | None = None):
+                 clock: Callable[[], datetime] | None = None, notifier: Notifier | None = None):
         self.cfg = cfg
         self.db = db
+        self.notifier = notifier or Notifier(cfg.notify)
         self.client = client or RadikoClient(timeout=cfg.fetch.timeout_seconds)
         tz = ZoneInfo(cfg.timezone)
         self.clock = clock or (lambda: datetime.now(tz).replace(tzinfo=None))
@@ -96,8 +99,23 @@ class Service:
         self.db.set_health('fetch', result)
         if ok:
             self.db.set_health('fetch_last_success', result['finished_at'])
+        self._notify_fetch_errors(errors)
         self.regenerate()
         return result
+
+    def _notify_fetch_errors(self, errors: dict[str, str]) -> None:
+        """取得エラーの局の顔ぶれが変わったときだけ通知する（毎回は送らない）。"""
+        prev = self.db.health().get('fetch_error_notified', [])
+        cur = sorted(errors)
+        if cur and cur != prev:
+            body = '\n'.join(f'[{st}] {msg}' for st, msg in sorted(errors.items()))
+            self.notifier.send('番組表の取得エラー', body)
+        if cur != prev:
+            self.db.set_health('fetch_error_notified', cur)
+
+    def fetch_due(self) -> bool:
+        last = (self.db.health().get('fetch') or {}).get('finished_at')
+        return not last or parse_time(last) <= self.now() - timedelta(minutes=self.cfg.fetch.interval_minutes)
 
     def _program(self, row) -> Program:
         return Program(station=row['station'], start=row['start'], end=row['end'],
@@ -163,6 +181,8 @@ class Service:
 
     def regenerate(self, rules: list[Rule] | None = None, keep: dict[BroadcastKey, dict] | None = None) -> dict:
         with self.lock:
+            # 期限を過ぎた予約は生成より先に失敗として確定させる（黙って消さないため）
+            self.expire()
             existing = self.db.reservations()
             entries = self._plan(rules if rules is not None else self.db.rules(), existing)
             save, delete = planner.apply(entries, existing, keep)
@@ -461,14 +481,147 @@ class Service:
             })
         return out
 
+    # ================= 録音実行 =================
+
+    def recorder(self) -> Recorder:
+        c = self.cfg
+        return Recorder(c.rec_radiko_ts_sh, c.tmp_dir, c.storage_dir, c.radiko_email, c.radiko_pw,
+                        c.recording.timeout_minutes, c.fetch.timeout_seconds)
+
+    def recover(self) -> int:
+        """起動時: 録音中のまま止まった予約を予約中に戻す（再試行される）。"""
+        with self.lock:
+            stuck = self.db.reservations('WHERE state = ?', (RES_RECORDING,))
+            for r in stuck:
+                r.state = RES_SCHEDULED
+                r.last_error = r.last_error or 'サービス停止で録音が中断された'
+                self.db.save_reservation(r, self.now_str())
+            return len(stuck)
+
+    def expire(self) -> int:
+        """聴取期限（再試行の締め切り）を過ぎた予約を失敗として確定する。"""
+        with self.lock:
+            now = self.now()
+            n = 0
+            for job in self.jobs():
+                if job['deadline'] <= now:
+                    reason = job['parts'][0].last_error or '録音されないまま聴取期限を過ぎた'
+                    self._fail(job, f'期限切れ: {reason}')
+                    n += 1
+            return n
+
+    def due_jobs(self) -> list[dict]:
+        now = self.now()
+        now_s = now.strftime(TIME_FMT)
+        return [j for j in self.jobs()
+                if j['record_at'] <= now < j['deadline']
+                and all(p.next_attempt_at <= now_s for p in j['parts'])]
+
+    def run_due(self, recorder: Recorder | None = None) -> list[dict]:
+        """実行時刻を過ぎたジョブを順に録音する。"""
+        recorder = recorder or self.recorder()
+        self.expire()
+        results = []
+        for job in self.due_jobs():
+            results.append(self.run_job(job, recorder))
+        return results
+
+    def run_job(self, job: dict, recorder: Recorder) -> dict:
+        parts: list[Reservation] = job['parts']
+        with self.lock:
+            fresh = [self.db.reservation(p.id) for p in parts]
+            if any(f is None or f.state != RES_SCHEDULED for f in fresh):
+                return {'status': 'skipped'}
+            for p in fresh:
+                p.state = RES_RECORDING
+                p.attempts += 1
+                self.db.save_reservation(p, self.now_str())
+            parts = fresh
+        job = {**job, 'parts': parts}
+        try:
+            path = recorder.record(parts, job['tags'], parts[0].img)
+        except RecordError as e:
+            return self._attempt_failed(job, str(e))
+        except Exception as e:  # noqa: BLE001 想定外でも予約を録音中のまま放置しない
+            logger.exception('録音で想定外のエラー')
+            return self._attempt_failed(job, f'想定外のエラー: {e}')
+        return self._succeeded(job, path)
+
+    def _history(self, job: dict, status: str, reason: str = '', filepath: str = '') -> dict:
+        parts = job['parts']
+        rule = job['rule']
+        return {
+            'reservation_ids': [p.id for p in parts], 'station': parts[0].station,
+            'start': parts[0].start, 'end': parts[-1].end, 'title': parts[0].title, 'pfm': parts[0].pfm,
+            'rule_id': rule.id, 'rule_name': rule.name, 'status': status, 'reason': reason,
+            'filepath': filepath, 'attempts': max(p.attempts for p in parts),
+            'parts': [{'station': p.station, 'start': p.start, 'end': p.end, 'title': p.title} for p in parts],
+            'finished_at': self.now_str(),
+        }
+
+    def _succeeded(self, job: dict, path) -> dict:
+        with self.lock:
+            for p in job['parts']:
+                p.state, p.last_error, p.next_attempt_at = RES_DONE, '', ''
+                self.db.save_reservation(p, self.now_str())
+            h = self._history(job, 'success', filepath=str(path))
+            self.db.add_history(h)
+        if self.cfg.notify.on_success:
+            self.notifier.send(f'録音完了: {h["title"]}', self._describe(h))
+        return h
+
+    def _attempt_failed(self, job: dict, reason: str) -> dict:
+        """失敗。締め切り前に再試行できれば予約中に戻し、できなければ失敗を確定する。"""
+        intervals = self.cfg.recording.retry_intervals_minutes
+        attempts = max(p.attempts for p in job['parts'])
+        nxt = self.now() + timedelta(minutes=intervals[min(attempts - 1, len(intervals) - 1)])
+        if nxt >= job['deadline']:
+            return self._fail(job, reason)
+        with self.lock:
+            for p in job['parts']:
+                p.state, p.last_error, p.next_attempt_at = RES_SCHEDULED, reason, nxt.strftime(TIME_FMT)
+                self.db.save_reservation(p, self.now_str())
+        logger.warning(f'録音失敗（{attempts}回目、{nxt:%m/%d %H:%M} に再試行）: {reason}')
+        return {'status': 'retry', 'reason': reason, 'next_attempt_at': nxt.strftime(TIME_FMT)}
+
+    def _fail(self, job: dict, reason: str) -> dict:
+        with self.lock:
+            for p in job['parts']:
+                p.state, p.last_error, p.next_attempt_at = RES_FAILED, reason, ''
+                self.db.save_reservation(p, self.now_str())
+            h = self._history(job, 'failed', reason=reason)
+            self.db.add_history(h)
+        self.notifier.send(f'録音失敗: {h["title"]}', self._describe(h))
+        return h
+
+    @staticmethod
+    def _describe(h: dict) -> str:
+        s, e = parse_time(h['start']), parse_time(h['end'])
+        lines = [f'番組: {h["title"]}', f'局: {h["station"]}', f'放送: {s:%Y-%m-%d %H:%M}-{e:%H:%M}',
+                 f'ルール: {h["rule_name"]}', f'試行回数: {h["attempts"]}']
+        if h.get('pfm'):
+            lines.append(f'出演者: {h["pfm"]}')
+        if h.get('filepath'):
+            lines.append(f'保存先: {h["filepath"]}')
+        if h.get('reason'):
+            lines.append(f'理由: {h["reason"]}')
+        return '\n'.join(lines)
+
     # ================= 履歴・健全性 =================
 
     def history(self, **kw) -> list[dict]:
         return self.db.history(**kw)
 
-    def purge_history(self) -> int:
+    def purge(self) -> dict:
+        """保存期間を過ぎた履歴と、番組表の範囲を外れた確定済みの予約を消す。"""
         before = (self.now() - timedelta(days=self.cfg.history.retention_days)).strftime(TIME_FMT)
-        return self.db.purge_history(before)
+        old = (self.now() - timedelta(days=self.cfg.recording.timefree_days + 1)).strftime(TIME_FMT)
+        with self.lock, self.db.tx() as c:
+            h = self.db.purge_history(before)
+            r = c.execute("DELETE FROM reservations WHERE state IN ('done', 'failed', 'cancelled') AND start < ?",
+                          (old,)).rowcount
+        self.db.set_health('purge', {'at': self.now_str(), 'history': h, 'reservations': r})
+        return {'history': h, 'reservations': r}
 
     def health(self) -> dict:
         h = self.db.health()
@@ -476,7 +629,12 @@ class Service:
         last = h.get('fetch_last_success')
         fetch_ok = bool(last) and parse_time(last) > now - timedelta(minutes=self.cfg.fetch.interval_minutes * 2 + 30)
         beat = h.get('scheduler_heartbeat')
-        sched_ok = bool(beat) and parse_time(beat) > now - timedelta(seconds=self.cfg.scheduler_interval_seconds * 5)
+        # 録音中は1ジョブの間ハートビートが止まるので、その分の猶予を足す
+        recording = self.db.q("SELECT COUNT(*) AS n FROM reservations WHERE state = 'recording'")[0]['n']
+        grace = timedelta(seconds=self.cfg.scheduler_interval_seconds * 5)
+        if recording:
+            grace += timedelta(minutes=self.cfg.recording.timeout_minutes * 2)
+        sched_ok = bool(beat) and parse_time(beat) > now - grace
         counts = {s: 0 for s in (RES_SCHEDULED, RES_RECORDING, RES_DONE, RES_FAILED, RES_CANCELLED)}
         for r in self.db.q('SELECT state, COUNT(*) AS n FROM reservations GROUP BY state'):
             counts[r['state']] = r['n']

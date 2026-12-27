@@ -4,6 +4,29 @@
 
 形式:
 
+## 2026-12-27 段階2: 録音実行、履歴、失敗通知
+
+- やったこと:
+  - `recorder.py`: rec_radiko_ts を現行と同じ引数（`-u https://radiko.jp/#!/ts/{局}/{開始} -o … [-m -p]`）で呼ぶ。複数枠は ffmpeg concat で連結、mutagen でタグ（artist/album/title/アートワーク）、保存先へ配置。既存ファイルは上書きせず、同名なら `_{局}_{開始}`（2件目以降は連番）を付ける。保存先が storage_dir の外になるテンプレートは失敗にする。
+  - `notifier.py`: メール（SMTP STARTTLS）と Slack（Incoming Webhook）を `notify.method` で選ぶ。通知の失敗は録音を止めない。
+  - `core.py` に録音ジョブを追加。ジョブ = 連結まとまり（予約は放送ごと、ジョブはファイルごと）。
+    - 実行時刻 = 最後の枠の終了 + `start_delay_minutes`。締め切り = 最初の枠の開始 + `timefree_days` - `deadline_margin_minutes`。
+    - 失敗したら `retry_intervals_minutes` の間隔で再試行（最後の値を繰り返す）。次の再試行が締め切りを越えるなら失敗を確定し、通知し、履歴に理由を残す。
+    - 締め切りを過ぎても録音されていない予約（サービス停止中など）は、予約生成の前に失敗として確定する（黙って消さない）。
+    - 起動時、録音中のまま止まった予約は予約中に戻して再試行する。
+    - 履歴はジョブごと（由来ルール、試行回数、保存先、理由、各枠）。保存期間 `history.retention_days` を過ぎたら日次で削除。番組表の範囲を外れた確定済み予約も削除。
+    - 番組表取得のエラーは、エラー局の顔ぶれが変わったときだけ通知する。
+  - `scheduler.py`: 常駐ループ（ハートビート、定期取得、録音、日次整理）。例外はループを止めず健全性に出す。
+  - `__main__.py`: `python -m radiko_service -c service.yaml {serve|fetch|upcoming|run-due|health}`。`service.sample.yaml` を追加。
+- テスト結果:
+  - `uv run pytest -q tests_service` → `45 passed in 1.77s`（録音系は偽の rec_radiko_ts が ffmpeg で実際に m4a を作る形で、タグ・連結後の長さ・上書きしない・再試行・締め切り後の失敗と通知・期限切れ・復帰・履歴削除を確認）
+  - 実録音確認（手動、一時ディレクトリ）: rec_radiko_ts（github.com/uru2/rec_radiko_ts を /tmp に取得）で LFR「有楽町930ステーション」2026-12-27 17:50-18:00 を「この回だけ」予約し、`run_due` で録音成功、保存先 `有楽町930ステーション/有楽町930ステーション_20261227.m4a`（3,713,708 bytes）。
+  - メール・Slack の実送信は未実施（認証情報を使わないため）。送信失敗が録音を止めないことは到達不能な webhook で確認。
+- 現行版との違い（意図したもの）:
+  - 録音成功の通知は既定で送らない（`notify.on_success: true` で送る）。失敗は常に通知。
+  - 保存時に上書きしないのは全予約共通（現行は優先局つきの場合だけ）。
+- 残件: 段階3以降。
+
 ## 2026-12-27 段階1: コア + SQLite + 番組表取得 + 予約生成
 
 - やったこと:

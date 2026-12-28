@@ -295,6 +295,8 @@ function treeEditor(getRoot, setRoot, onChange) {
           h('button', { onclick: () => edit(() => kids.push(leaf())) }, '+条件'),
           h('button', { onclick: () => edit(() => kids.push({ or: [leaf()] })) }, '+グループ'),
           h('button', { title: 'このグループに一致する番組を除外する条件に変える', onclick: () => edit(() => replace({ not: node })) }, 'NOTにする'),
+          // 子が1つのグループは意味を持たない（AND/OR どちらでも子そのもの）。どの階層でも、最上位でも、枠を外して子だけ残せる。
+          kids.length === 1 ? h('button', { class: 'unwrap', title: 'このグループの枠を外し、中の条件だけ残す（条件の意味は変わらない）', onclick: () => edit(() => replace(kids[0])) }, 'グループを解除') : null,
           delBtn('× グループを削除', 'この枠のグループ（中の条件ごと）を削除する', replace)),
         kids.map((c, i) => {
           const r = (n) => { if (n === null) kids.splice(i, 1); else kids[i] = n; if (!kids.length) kids.push(leaf()); };
@@ -369,6 +371,8 @@ async function viewRuleEdit(id, $view) {
     tree.edit(() => { rule.condition = c; });
   });
 
+  // チェックボックスはどれも「チェックボックスの右にラベル」の1行にそろえる
+  const check = (box, label) => h('label', { class: 'check' }, box, h('span', {}, label));
   const inp = (label, get, set, attrs = {}) => h('label', {}, label, h('input', { value: get() ?? '', oninput: (e) => { set(e.target.value); changed(); }, ...attrs }));
   rule.template = rule.template || {};
   const tmpl = (k, ph) => inp(k, () => rule.template[k], (v) => { if (v) rule.template[k] = v; else delete rule.template[k]; }, { placeholder: ph });
@@ -445,10 +449,10 @@ async function viewRuleEdit(id, $view) {
           inp('連結キー (series_key)', () => rule.series_key, (v) => { rule.series_key = v; }, { placeholder: '空なら番組名から' }),
           inp('優先局（同じ放送回が複数局にあるとき、カンマ区切り）', () => rule.preferred_stations.join(','), (v) => { rule.preferred_stations = v.split(',').map((s) => s.trim()).filter(Boolean); }),
           inp('優先度（複数ルールが一致したとき大きい方を採用）', () => rule.priority, (v) => { rule.priority = parseInt(v || '0', 10) || 0; }, { type: 'number' }),
-          h('label', {}, '有効', h('input', { type: 'checkbox', checked: rule.enabled, onchange: (e) => { rule.enabled = e.target.checked; changed(); } })),
-          h('label', {}, h('span', {}, h('input', { type: 'checkbox', checked: !!rule.bundle_overlaps, onchange: (e) => { rule.bundle_overlaps = e.target.checked; changed(); } }),
-            ' 時間が重なり同じ語に一致した放送は最長の1件に束ねる')),
-          h('label', {}, h('span', {}, past, ' 放送済み（タイムフリー期間内）の回も録る')),
+          check(h('input', { type: 'checkbox', checked: rule.enabled, onchange: (e) => { rule.enabled = e.target.checked; changed(); } }), '有効'),
+          check(h('input', { type: 'checkbox', checked: !!rule.bundle_overlaps, onchange: (e) => { rule.bundle_overlaps = e.target.checked; changed(); } }),
+            '時間が重なり同じ語に一致した放送は最長の1件に束ねる'),
+          check(past, '放送済み（タイムフリー期間内）の回も録る'),
           h('label', {}, 'この時刻以降に始まる放送だけ (active_from)', af)),
         h('div', { class: 'row', style: 'margin-top:12px' }, save, del, h('button', { onclick: () => history.back() }, '戻る'))),
       h('div', {}, h('h3', {}, 'dry-run'), dryState, result)));

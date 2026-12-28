@@ -34,6 +34,8 @@ class Scheduler:
 
     def run(self) -> None:
         self.svc.recover()
+        # 予約はルールと番組表から決まる。一致の定義が変わった版で起動しても、次の取得を待たずに揃える
+        self.svc.regenerate()
         while not self._stop.is_set():
             self.tick()
             self._stop.wait(self.svc.cfg.scheduler_interval_seconds)

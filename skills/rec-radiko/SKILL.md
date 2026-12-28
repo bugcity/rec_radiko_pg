@@ -37,7 +37,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 条件木:
 - 葉 `{"field": F, "op": O, "value": "..."}`
   - F: `title`（番組名） `pfm`（出演者） `desc`（説明文） `station`（局コード、例 LFR / TBS / QRR） `weekday`（月 火 水 木 金 土 日） `time`（`"HH:MM-HH:MM"`、開始-終了、24時間表記）
-  - O: `exact` `contains` `prefix` `regex`。regex 以外は全角半角・大小文字・空白・記号の差を無視する。regex は大小文字を無視して部分一致（re.search）。
+  - O: `exact` `contains` `prefix` `regex`。regex 以外は全角半角・大小文字・空白・記号（`#` の有無を含む）の差を無視する。regex は大小文字を無視して部分一致（re.search）。
 - 節 `{"and": [...]}` `{"or": [...]}` `{"not": {...}}`。除外は NOT で書く。
 
 作り方:

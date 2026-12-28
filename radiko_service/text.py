@@ -1,13 +1,16 @@
 """文字列の正規化。
 
-現行版 radiko.normalize_text と同じ規則を持つ（現行版に依存しないよう複製している）。
+現行版 radiko.normalize_text の規則を複製し（現行版に依存しないため）、記号に # を加えている。
+radiko の番組名は '# ラジぐぅ' 'パンサー向井の#ふらっと' '＃みちょパラ' のように # を飾りとして付けたり
+付けなかったりするので、# も他の記号と同じく「表記の差」として消す（全角 ＃ は NFKC で # になる。
+音楽記号の ♯ も同じ用途で使われるので含める）。現行版の動作は変えていない。
 """
 import re
 import unicodedata
 
 import jaconv
 
-_SYMBOLS = re.compile(r'[!！?？・･:：\-ー~〜_/／\(\)\[\]【】「」『』<>＜＞☆★♪＊*\.、。,]')
+_SYMBOLS = re.compile(r'[!！?？・･:：\-ー~〜_/／\(\)\[\]【】「」『』<>＜＞☆★♪＊*\.、。,#♯]')
 
 
 def normalize(text: str) -> str:
@@ -22,9 +25,9 @@ def normalize(text: str) -> str:
 
 
 def episode_title(text: str) -> str:
-    """同一放送回の判定用。語や回数は消さず、表記差だけを消す（現行版と同じ）。"""
+    """同一放送回の判定用。語や回数は消さず、表記差だけを消す（現行版の規則に # を加えたもの。normalize と同じ理由）。"""
     text = unicodedata.normalize('NFKC', text or '').casefold()
-    return re.sub(r'[\s!！?？・･:：～〜()\[\]【】「」『』]', '', text)
+    return re.sub(r'[\s!！?？・･:：～〜()\[\]【】「」『』#♯]', '', text)
 
 
 def strip_suffixes(text: str, patterns: list[str]) -> str:

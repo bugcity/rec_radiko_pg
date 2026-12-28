@@ -2,7 +2,7 @@
 // Web UI。状態は持たず、表示はすべてサービスの API から取る。
 // サーバーのデータは textContent でのみ描画する（innerHTML に入れない）。
 
-const $view = document.getElementById('view');
+const $main = document.getElementById('view');   // 表示中のページを入れる場所（各画面は自分のページ要素に描く）
 const $modal = document.getElementById('modal');
 const $modalBody = document.getElementById('modal-body');
 let META = null;
@@ -143,7 +143,7 @@ function radikoDays() {
   return { today: stamp(base).slice(0, 8), days: out };
 }
 
-async function viewGuide() {
+async function viewGuide($view) {
   const q = params();
   const { today, days } = radikoDays();
   const date = q.date || today;
@@ -184,7 +184,7 @@ async function viewGuide() {
 }
 
 // ---------- 検索 ----------
-async function viewSearch() {
+async function viewSearch($view) {
   const q = params();
   const input = h('input', { placeholder: '番組名・出演者', value: q.q || '', style: 'flex:1 1 240px' });
   const desc = h('input', { type: 'checkbox', checked: q.desc === '1' });
@@ -201,7 +201,7 @@ async function viewSearch() {
 }
 
 // ---------- 予約予定 ----------
-async function viewUpcoming() {
+async function viewUpcoming($view) {
   const q = params();
   const all = q.cancelled === '1';
   const list = await api('/api/upcoming' + (all ? '?include_cancelled=true' : ''));
@@ -232,7 +232,7 @@ async function viewUpcoming() {
 }
 
 // ---------- ルール一覧 ----------
-async function viewRules() {
+async function viewRules($view) {
   const rules = await api('/api/rules');
   const staleDays = 14;
   fill($view, h('h2', {}, 'ルール'), h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => go('#/rules/new') }, '新しいルール')),
@@ -300,7 +300,7 @@ function treeEditor(getRoot, setRoot, onChange) {
   return wrap;
 }
 
-async function viewRuleEdit(id) {
+async function viewRuleEdit(id, $view) {
   const q = params();
   const isNew = id === 'new';
   let rule;
@@ -421,7 +421,7 @@ function askKeep(removed, isDelete) {
 }
 
 // ---------- おすすめ ----------
-async function viewRecommend() {
+async function viewRecommend($view) {
   const list = await api('/api/recommendations');
   const KIND = { special: '特番', performer: 'よく録る出演者', genre_new: '同ジャンルの新番組' };
   fill($view, h('h2', {}, 'おすすめ'),
@@ -446,7 +446,7 @@ function tagLine(t, label) {
   return h('div', { class: 'muted' }, `${label}: ` + ['artist', 'album', 'title'].map((k) => `${k}: ${t[k] || '（空）'}`).join(' / '));
 }
 
-async function viewHistory() {
+async function viewHistory($view) {
   const q = params();
   const status = q.status || '';
   const list = await api('/api/history?limit=200' + (status ? `&status=${status}` : ''));
@@ -464,7 +464,7 @@ async function viewHistory() {
 }
 
 // ---------- 状態 ----------
-async function viewStatus() {
+async function viewStatus($view) {
   const s = await api('/api/health');
   const f = s.fetch.last || {};
   const fetchBtn = h('button', {}, '今すぐ番組表を取得');
@@ -486,19 +486,32 @@ async function viewStatus() {
 }
 
 // ---------- ルーター ----------
-async function render() {
+// 画面は呼ぶたびに新しいページ要素へ描き、最後に呼んだものだけを表示する。
+// - 画面を移ったとき（タブ・URL の変更）は、データを待たずにすぐ新しいページ（読み込み中）に切り替える
+// - 同じ画面の再描画（操作の後）は、描き終わるまで今の表示を残す（ちらつかせない）
+// 追い越された描画は表示に付いていないページに描くだけなので、新しい画面を上書きしない。
+let renderSeq = 0;
+function loadingPage(path) {
+  const tab = [...document.querySelectorAll('#nav a')].find((a) => path.startsWith(a.getAttribute('href').slice(1)));
+  return [h('h2', {}, tab ? tab.textContent : ''), h('div', { class: 'loading' }, h('span', { class: 'spinner' }), '読み込み中…')];
+}
+async function render(navigated = false) {
+  const seq = ++renderSeq;
   const path = location.hash.replace(/^#/, '').split('?')[0] || '/guide';
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', path.startsWith(a.getAttribute('href').slice(1))));
+  const page = h('div', {}, loadingPage(path));
+  if (navigated) { fill($main, page); window.scrollTo(0, 0); }
   try {
     META = await api('/api/meta');
     if (!STATIONS) STATIONS = await api('/api/stations');
     const m = path.match(/^\/rules\/(\w+)/);
-    if (m) return await viewRuleEdit(m[1]);
     const views = { '/guide': viewGuide, '/search': viewSearch, '/upcoming': viewUpcoming, '/rules': viewRules, '/recommend': viewRecommend, '/history': viewHistory, '/status': viewStatus };
-    await (views[path] || viewGuide)();
+    if (m) await viewRuleEdit(m[1], page);
+    else await (views[path] || viewGuide)(page);
   } catch (e) {
-    fill($view, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message));
+    fill(page, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message));
   }
+  if (seq === renderSeq && page.parentNode !== $main) fill($main, page);
 }
-window.addEventListener('hashchange', render);
-render();
+window.addEventListener('hashchange', () => render(true));
+render(true);

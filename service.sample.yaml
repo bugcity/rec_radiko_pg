@@ -45,6 +45,25 @@ recording:
 history:
   retention_days: 365
 
+# 録音後の内容による集約。同じ放送回を別の局・別の時間帯で録った録音（時差ネット）を、
+# 先頭の音声指紋で比べて同じなら1つにする。残すのは局の順位（優先局 → station_priority）→ 長い方 → 先の録音。
+# 重複の方は削除せず quarantine_dir へ移し、quarantine_days 後に削除する（それまでは履歴から取り消せる）。
+# 判定根拠（ビット誤り率、一致ブロック率、ずれ、長さ）は録音履歴に残る。
+dedupe:
+  enabled: true
+  action: move             # move: 重複を quarantine_dir へ移す / report: 判定を履歴に残すだけ
+  window_days: 7           # 放送開始がこの日数以内の、別の局の同じ番組の録音と比べる
+  compare_seconds: 180     # 先頭から比べる長さ
+  max_offset_seconds: 60   # 局ごとの開始のずれとして探す幅
+  max_ber: 0.35            # 全体のビット誤り率（補助の基準。別の内容は約 0.5）
+                           # 主な基準は一致ブロック率（下の2つ）
+  block_ber: 0.30          # 約3秒ごとのブロックを一致とみなすビット誤り率
+  min_match_ratio: 0.7     # 一致ブロックの割合
+  min_overlap_seconds: 90  # 比べられた長さの下限
+  max_duration_diff_seconds: 120
+  quarantine_dir: ./service_data/duplicates
+  quarantine_days: 30      # 0 なら削除しない
+
 notify:
   method: none             # none / email / slack
   on_success: false        # 録音成功も通知するか（失敗は常に通知）

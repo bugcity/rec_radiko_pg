@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS history (
     attempts INTEGER NOT NULL DEFAULT 0,
     parts TEXT NOT NULL DEFAULT '[]',
     tags TEXT NOT NULL DEFAULT '{}',
+    -- 内容による集約の記録（比較の根拠、残した / 集約した、移した先）。core.Service.dedupe
+    dedupe TEXT NOT NULL DEFAULT '{}',
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
@@ -119,6 +121,7 @@ ADDED_COLUMNS = (
     ('rules', 'bundle_overlaps', 'INTEGER NOT NULL DEFAULT 0'),
     ('reservations', 'bundled', "TEXT NOT NULL DEFAULT '[]'"),
     ('history', 'tags', "TEXT NOT NULL DEFAULT '{}'"),
+    ('history', 'dedupe', "TEXT NOT NULL DEFAULT '{}'"),
     *(('programs', f'n_{f}', "TEXT NOT NULL DEFAULT ''") for f in ('title', 'pfm', 'desc', 'station', 'weekday', 'time')),
 )
 
@@ -340,14 +343,26 @@ class Database:
             params.append(rule_id)
         sql = 'SELECT * FROM history' + (' WHERE ' + ' AND '.join(where) if where else '')
         sql += ' ORDER BY finished_at DESC, id DESC LIMIT ? OFFSET ?'
-        out = []
-        for r in self.q(sql, [*params, limit, offset]):
-            d = dict(r)
-            d['reservation_ids'] = json.loads(d['reservation_ids'])
-            d['parts'] = json.loads(d['parts'])
-            d['tags'] = json.loads(d['tags'])
-            out.append(d)
-        return out
+        return [self._history_row(r) for r in self.q(sql, [*params, limit, offset])]
+
+    @staticmethod
+    def _history_row(r) -> dict:
+        d = dict(r)
+        for k in ('reservation_ids', 'parts', 'tags', 'dedupe'):
+            d[k] = json.loads(d[k])
+        return d
+
+    def history_where(self, where: str = '', params: Iterable = ()) -> list[dict]:
+        return [self._history_row(r) for r in self.q(f'SELECT * FROM history {where} ORDER BY id', list(params))]
+
+    def history_entry(self, history_id: int) -> dict | None:
+        found = self.history_where('WHERE id = ?', (history_id,))
+        return found[0] if found else None
+
+    def set_history_dedupe(self, history_id: int, dedupe: dict) -> None:
+        with self.tx() as c:
+            c.execute('UPDATE history SET dedupe = ? WHERE id = ?',
+                      (json.dumps(dedupe, ensure_ascii=False), history_id))
 
     def purge_history(self, before: str) -> int:
         with self.tx() as c:

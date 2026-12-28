@@ -489,6 +489,7 @@ async function viewRecommend($view) {
       return h('div', { class: 'card' },
         h('div', { class: 'row' }, badge('changed', KIND[r.kind]), h('b', {}, when(p.start, p.end)), stationName(p.station)),
         h('div', { class: 'item', onclick: () => showProgram(p) }, p.title, p.pfm ? h('span', { class: 'muted' }, ` / ${p.pfm}`) : null),
+        r.other_stations.length ? h('div', { class: 'muted' }, '同じ放送回: ', r.other_stations.map((o) => `${stationName(o.station)} ${when(o.start, o.end)}`).join(' / ')) : null,
         h('div', { class: 'muted' }, '根拠: ', r.reason),
         h('ul', { class: 'muted' }, r.evidence.map((e) => h('li', {}, `${when(e.start)} ${e.title}`))),
         h('div', { class: 'row' }, once, h('button', { onclick: () => go(`#/rules/new?station=${p.station}&start=${p.start}&end=${p.end}`) }, '毎回録音（ルールを作る）')));
@@ -500,6 +501,30 @@ function tagLine(t, label) {
   // 設定したタグ（以前の履歴には記録がない）
   if (!t || !Object.keys(t).length) return null;
   return h('div', { class: 'muted' }, `${label}: ` + ['artist', 'album', 'title'].map((k) => `${k}: ${t[k] || '（空）'}`).join(' / '));
+}
+
+// 内容による集約の記録（history.dedupe）
+function dedupeInfo(x) {
+  const d = x.dedupe || {};
+  const pct = (v) => (v == null ? '-' : `${Math.round(v * 1000) / 10}%`);
+  const why = (e) => e ? `根拠: 先頭${e.thresholds ? e.thresholds.compare_seconds : '?'}秒の音声指紋 ビット誤り率 ${pct(e.ber)}（しきい値 ${pct(e.thresholds && e.thresholds.max_ber)}）、一致ブロック ${pct(e.match_ratio)}（${e.blocks}ブロック）、ずれ ${e.offset_seconds}秒、長さ ${(e.durations_seconds || []).join(' / ')}秒` : '';
+  if (d.state === 'merged' || d.state === 'duplicate') {
+    const undo = h('button', {}, '集約を取り消す');
+    undo.onclick = busy(undo, async () => { await api(`/api/history/${x.id}/restore-duplicate`, { method: 'POST' }); toast('元に戻した'); render(); });
+    return h('div', { class: 'card' },
+      h('div', {}, badge('changed', '重複として集約'), ` 履歴 #${d.into}（${stationName(d.into_station)} ${when(d.into_start)}）に残した`),
+      h('div', { class: 'muted' }, why(d.evidence)),
+      h('div', { class: 'muted' }, `残す方の決め方: ${d.keep_order}`),
+      h('div', { class: 'muted' }, d.state === 'merged' ? `ファイル: ${d.original_path} → ${d.moved_to}${d.deleted_at ? `（${when(d.deleted_at)} に削除済み）` : ''}` : 'ファイルは動かしていない（action: report）'),
+      d.deleted_at ? null : h('div', { class: 'row' }, undo));
+  }
+  const parts = [];
+  if (d.state === 'kept') parts.push(h('div', {}, badge('ok', '重複を集約して残した'), ' ', d.merged.map((m) => `#${m.id} ${stationName(m.station)} ${when(m.start)}`).join(' / ')));
+  if (d.state === 'restored') parts.push(h('div', { class: 'muted' }, `集約を取り消した（${when(d.restored_at)}）`));
+  const diff = (d.comparisons || []).filter((c) => !c.same);
+  if (diff.length) parts.push(h('div', { class: 'muted' }, '内容が別と判定: ', diff.map((c) => `#${c.with} ${stationName(c.station)}（${c.error ? '比較できない' : `${c.reason}、誤り率 ${pct(c.ber)}`}）`).join(' / ')));
+  if (d.error) parts.push(h('div', { class: 'muted' }, '集約の判定でエラー: ', d.error));
+  return parts.length ? parts : null;
 }
 
 async function viewHistory($view) {
@@ -516,7 +541,8 @@ async function viewHistory($view) {
       tagLine(x.tags, x.status === 'success' ? 'タグ' : '設定する予定だったタグ'),
       x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
       x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
-      x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null)) : h('p', { class: 'muted' }, '履歴はない'));
+      x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null,
+      dedupeInfo(x))) : h('p', { class: 'muted' }, '履歴はない'));
 }
 
 // ---------- 状態 ----------

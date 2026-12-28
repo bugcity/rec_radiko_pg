@@ -83,11 +83,13 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 ## 録音履歴と失敗
 
 - `recording_history(status="failed")` で失敗と理由（`reason`）を確認する。失敗はタイムフリーの聴取期限まで間隔を空けて再試行され、期限を過ぎて初めて失敗として記録・通知される。
+- 同じ放送回を別の局・別の時間帯で録った録音は、録音後に先頭の音声で比べて同じなら集約される。`recording_history` の `dedupe.state` が `merged` なら重複として `dedupe.into` の録音に集約し、ファイルは `dedupe.moved_to` に移した（削除ではない）。聞かれたら根拠（`dedupe.evidence` の `ber`・`match_ratio`・`offset_seconds`）と残した録音を伝える。取り消しは Web UI の録音履歴から行う。
 - `list_rules` の `last_recorded_at` が古く `upcoming_count` が 0 のルールは止まっている可能性がある（番組名の変更、放送終了など）。気付いたら利用者に伝え、search_programs で現在の番組名を調べて条件の修正を提案する。
 
 ## おすすめ
 
 - `recommendations()` の提案には、**必ず根拠を添える**: `reason`（例: 出演者「三四郎」を12回録音している）と `evidence`（元にした録音履歴の番組名と日付）。
+- 提案は放送回の単位。同じ放送回が複数局にあれば代表局を `program`、ほかを `other_stations` で返す。どれかの局で予約済みの放送回は出ない。
 - 種類: `special`（よく録る出演者の特番） `performer`（よく録る出演者が出る番組） `genre_new`（よく録るジャンルの新番組）。
 - 了承されたら、毎回録るならルール追加の流れ（dry-run から）に進む。単発なら `reserve_once` で予約し、予約予定を報告する。
 

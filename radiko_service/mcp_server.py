@@ -152,16 +152,22 @@ def build(client: httpx.Client | None = None) -> MCPServer:
 
     @mcp.tool()
     def recording_history(status: str | None = None, rule_id: int | None = None, limit: int = 50) -> list[dict]:
-        """録音履歴（新しい順）。status: success / failed。失敗には理由（reason）がある。"""
+        """録音履歴（新しい順）。status: success / failed。失敗には理由（reason）がある。
+        dedupe は内容による集約の記録: state が merged（重複として into の録音に集約し、ファイルを moved_to に移した）/
+        duplicate（重複と判定したが移していない）/ kept（重複を集約して残した方。merged に集約した録音）/ restored（集約を取り消した）。
+        evidence / comparisons に判定根拠（ber: 音声指紋のビット誤り率、match_ratio: 一致ブロック率、offset_seconds: ずれ）がある。"""
         params = {'limit': limit} | ({'status': status} if status else {}) | ({'rule_id': rule_id} if rule_id else {})
         return api('GET', '/api/history', params=params)
 
     @mcp.tool()
     def recommendations(limit: int = 20) -> list[dict]:
-        """録音履歴からのおすすめ。各提案の reason と evidence（元にした録音履歴）を利用者に必ず添える。"""
+        """録音履歴からのおすすめ。各提案の reason と evidence（元にした録音履歴）を利用者に必ず添える。
+        提案は放送回の単位。同じ放送回が複数局にあれば代表局の program と、ほかの局（other_stations）を返す。
+        予約済みの放送回（どれかの局で予約済み）は出ない。"""
         res = api('GET', '/api/recommendations', params={'limit': limit})
         return [{'kind': r['kind'], 'reason': r['reason'], 'evidence': r['evidence'],
-                 'program': _brief_program({**r['program'], 'reservation': None})} for r in res]
+                 'program': _brief_program({**r['program'], 'reservation': None}),
+                 'other_stations': r['other_stations']} for r in res]
 
     return mcp
 

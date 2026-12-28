@@ -27,6 +27,7 @@ def main(argv=None) -> int:
     up.add_argument('--days', type=int, default=7)
     sub.add_parser('run-due', help='実行時刻を過ぎた録音ジョブを実行')
     sub.add_parser('health', help='健全性を表示')
+    sub.add_parser('dedupe', help='まだ比べていない録音を内容で比べて集約する（既存の録音に後から適用する）')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
 
@@ -46,6 +47,8 @@ def main(argv=None) -> int:
                     print(f"    - {p['start'][8:12]}-{p['end'][8:12]} {p['title']}")
     elif args.cmd == 'run-due':
         print(json.dumps(svc.run_due(), ensure_ascii=False, indent=2, default=str))
+    elif args.cmd == 'dedupe':
+        print(json.dumps(svc.dedupe_unchecked(), ensure_ascii=False, indent=2))
     elif args.cmd == 'health':
         print(json.dumps(svc.health(), ensure_ascii=False, indent=2))
     return 0

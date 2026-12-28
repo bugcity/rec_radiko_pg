@@ -176,6 +176,11 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
                 rule_id: int | None = None):
         return svc.history(limit=limit, offset=offset, status=status, rule_id=rule_id)
 
+    @app.post('/api/history/{history_id}/restore-duplicate')
+    def restore_duplicate(history_id: int):
+        """内容による集約を取り消す（移した重複のファイルを元の場所に戻す）。"""
+        return svc.restore_duplicate(history_id)
+
     @app.get('/api/recommendations')
     def recommendations(limit: int = 30):
         return svc.recommendations(limit)

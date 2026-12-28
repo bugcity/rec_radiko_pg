@@ -23,4 +23,5 @@ service = [
     "uvicorn>=0.30",
     "httpx>=0.27",
     "mcp>=2.4,<3",
+    "numpy>=2.5.5",
 ]

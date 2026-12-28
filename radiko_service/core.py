@@ -11,6 +11,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from . import conditions, planner, templates
+from .dedupe import DUPLICATE, MERGED, Deduper
 from .config import Config
 from .db import Database
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_CANCELLED, RES_DONE, RES_FAILED,
@@ -56,6 +57,7 @@ class Service:
         )
         # ルール変更と予約生成を直列にする
         self.lock = threading.RLock()
+        self.deduper = Deduper(self)
 
     def now(self) -> datetime:
         return self.clock()
@@ -417,13 +419,19 @@ class Service:
     # ================= レコメンド =================
 
     def recommendations(self, limit: int = 30) -> list[dict]:
-        """録音履歴から、まだ予約していない番組を根拠つきで提案する。
+        """録音履歴から、まだ予約していない放送回を根拠つきで提案する。
 
         - performer: よく録る出演者（2回以上）が出る番組。特番らしい名前なら special とする
         - genre_new: よく録るジャンルで、番組名・説明に「新番組」とある番組
         同じ番組（連結キーが同じ）を録ったことがあるものは、録り逃しではなく別枠の再放送などとみなして除く。
+        提案の単位は放送回（planner.episode_key: 表記差を除いた番組名・開始・終了。局を問わない）。
+        - 同じ放送回のどれかの局の放送が予約済み（取消以外。束ねた元を含む）なら、その放送回は出さない。
+        - 同じ放送回が複数局にあれば1件にまとめ、代表局を出す。代表局は予約の局選択と同じ順位
+          （設定の station_priority → 局コード）。ほかの局は other_stations に出す。
+        内容による集約で重複とした録音は、同じ録音を2回数えないよう根拠から除く。
         """
-        hist = [h for h in self.db.history(limit=100000, status='success')]
+        hist = [h for h in self.db.history(limit=100000, status='success')
+                if h['dedupe'].get('state') not in (MERGED, DUPLICATE)]
         if not hist:
             return []
         perf: dict[str, list[dict]] = {}
@@ -437,9 +445,15 @@ class Service:
                 genres.setdefault(g, []).append(h)
         frequent = {k: v for k, v in perf.items() if len(v) >= 2}
         top_genres = {k: v for k, v in sorted(genres.items(), key=lambda kv: -len(kv[1]))[:3] if len(v) >= 2}
-        reserved = {r.key for r in self.db.reservations() if r.state != RES_CANCELLED}
+        # 予約済みの放送回（予約した放送と、その予約が代わりに録る束ねた元）
+        reserved = set()
+        for r in self.db.reservations():
+            if r.state == RES_CANCELLED:
+                continue
+            reserved.add(planner.episode_key_of(r.title, r.start, r.end))
+            reserved.update(planner.episode_key_of(b['title'], b['start'], b['end']) for b in r.bundled)
+        rank = planner.ranker(self.settings.station_priority)
         now = self.now_str()
-        out: dict[BroadcastKey, dict] = {}
 
         def evidence(rows):
             seen, ev = set(), []
@@ -450,25 +464,38 @@ class Service:
                 ev.append({'history_id': h['id'], 'title': h['title'], 'start': h['start'], 'station': h['station']})
             return ev[:5]
 
-        for p in self.store.select('WHERE start > ?', (now,)):
-            if p.key in reserved or make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series:
-                continue
+        def suggest(p: Program) -> dict | None:
             hits = [name for name in frequent if conditions.match_text('contains', name, p.pfm)]
             if hits:
                 name = max(hits, key=lambda n: len(frequent[n]))
                 special = re.search(r'特番|特別番組|スペシャル|SP\b|SP$', p.title, re.IGNORECASE) is not None
-                out[p.key] = {'kind': 'special' if special else 'performer', 'program': p.to_dict(),
-                              'reason': f'出演者「{name}」を{len(frequent[name])}回録音している'
-                                        + ('（特番）' if special else ''),
-                              'evidence': evidence(frequent[name])}
-                continue
+                return {'kind': 'special' if special else 'performer',
+                        'reason': f'出演者「{name}」を{len(frequent[name])}回録音している' + ('（特番）' if special else ''),
+                        'evidence': evidence(frequent[name])}
             pg = [g for g in (x.strip() for x in p.genre.split('/')) if g in top_genres]
             if pg and ('新番組' in p.title or '新番組' in strip_html(p.desc)):
-                out[p.key] = {'kind': 'genre_new', 'program': p.to_dict(),
-                              'reason': f'よく録るジャンル「{pg[0]}」の新番組',
-                              'evidence': evidence(top_genres[pg[0]])}
+                return {'kind': 'genre_new', 'reason': f'よく録るジャンル「{pg[0]}」の新番組',
+                        'evidence': evidence(top_genres[pg[0]])}
+            return None
+
+        episodes: dict[tuple, list[Program]] = {}
+        for p in self.store.select('WHERE start > ?', (now,)):
+            episodes.setdefault(planner.episode_key(p), []).append(p)
+        out = []
+        for ep, progs in episodes.items():
+            if ep in reserved:
+                continue
+            progs.sort(key=lambda p: (rank(p.station), p.station))
+            if any(make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series for p in progs):
+                continue
+            # 根拠は代表局の放送から。代表局で出なければ（出演者欄の差など）ほかの局の放送から
+            found = next(((p, s) for p in progs if (s := suggest(p)) is not None), None)
+            if found is None:
+                continue
+            out.append({**found[1], 'program': progs[0].to_dict(),
+                        'other_stations': [key_dict(p.key) for p in progs[1:]]})
         order = {'special': 0, 'performer': 1, 'genre_new': 2}
-        return sorted(out.values(), key=lambda x: (order[x['kind']], x['program']['start']))[:limit]
+        return sorted(out, key=lambda x: (order[x['kind']], x['program']['start']))[:limit]
 
     # ================= 予約 =================
 
@@ -631,7 +658,38 @@ class Service:
         except Exception as e:  # noqa: BLE001 想定外でも予約を録音中のまま放置しない
             logger.exception('録音で想定外のエラー')
             return self._attempt_failed(job, f'想定外のエラー: {e}')
-        return self._succeeded(job, path)
+        h = self._succeeded(job, path)
+        h['dedupe'] = self.dedupe(h['id'])
+        return h
+
+    # ================= 内容による集約 =================
+
+    def dedupe(self, history_id: int) -> dict | None:
+        """録音後の内容による集約（dedupe.py）。集約の失敗は録音の成功を変えない。"""
+        try:
+            return self.deduper.run(history_id)
+        except Exception as e:  # noqa: BLE001
+            logger.exception('内容による集約で想定外のエラー')
+            h = self.db.history_entry(history_id)
+            if h is not None:
+                self.db.set_history_dedupe(history_id, {**h['dedupe'], 'checked_at': self.now_str(),
+                                                        'error': f'想定外のエラー: {e}'})
+            return None
+
+    def dedupe_unchecked(self) -> list[dict]:
+        """まだ比べていない録音を比べる（既存の録音に後から適用する）。"""
+        out = []
+        for hid in self.deduper.unchecked():
+            out.append({'history_id': hid, 'dedupe': self.dedupe(hid)})
+        return out
+
+    def restore_duplicate(self, history_id: int) -> dict:
+        try:
+            return self.deduper.restore(history_id)
+        except LookupError as e:
+            raise NotFound(str(e)) from e
+        except ValueError as e:
+            raise Invalid(str(e)) from e
 
     def _history(self, job: dict, status: str, reason: str = '', filepath: str = '') -> dict:
         parts = job['parts']
@@ -655,7 +713,7 @@ class Service:
                 p.state, p.last_error, p.next_attempt_at = RES_DONE, '', ''
                 self.db.save_reservation(p, self.now_str())
             h = self._history(job, 'success', filepath=str(path))
-            self.db.add_history(h)
+            h['id'] = self.db.add_history(h)
         if self.cfg.notify.on_success:
             self.notifier.send(f'録音完了: {h["title"]}', self._describe(h))
         return h
@@ -706,15 +764,16 @@ class Service:
                 for h in self.db.history(**kw)]
 
     def purge(self) -> dict:
-        """保存期間を過ぎた履歴と、番組表の範囲を外れた確定済みの予約を消す。"""
+        """保存期間を過ぎた履歴と、番組表の範囲を外れた確定済みの予約と、移した重複の保存期間を過ぎたファイルを消す。"""
         before = (self.now() - timedelta(days=self.cfg.history.retention_days)).strftime(TIME_FMT)
         old = (self.now() - timedelta(days=self.cfg.recording.timefree_days + 1)).strftime(TIME_FMT)
+        q = self.deduper.purge()
         with self.lock, self.db.tx() as c:
             h = self.db.purge_history(before)
             r = c.execute("DELETE FROM reservations WHERE state IN ('done', 'failed', 'cancelled') AND start < ?",
                           (old,)).rowcount
-        self.db.set_health('purge', {'at': self.now_str(), 'history': h, 'reservations': r})
-        return {'history': h, 'reservations': r}
+        self.db.set_health('purge', {'at': self.now_str(), 'history': h, 'reservations': r, 'duplicates': q})
+        return {'history': h, 'reservations': r, 'duplicates': q}
 
     def health(self) -> dict:
         h = self.db.health()

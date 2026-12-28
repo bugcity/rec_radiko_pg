@@ -95,7 +95,12 @@ def adoption_order(rule: Rule) -> tuple:
 
 
 def episode_key(p: Program) -> tuple:
-    return (episode_title(p.title), p.start, p.end)
+    """同じ放送回の同一性（表記差を除いた番組名・開始・終了）。局を問わない。"""
+    return episode_key_of(p.title, p.start, p.end)
+
+
+def episode_key_of(title: str, start: str, end: str) -> tuple:
+    return (episode_title(title), start, end)
 
 
 class ProgramSource(Protocol):

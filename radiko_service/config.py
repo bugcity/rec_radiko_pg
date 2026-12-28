@@ -63,6 +63,23 @@ class HistoryConfig:
 
 
 @dataclass
+class DedupeConfig:
+    """録音後の内容による集約（同じ放送回を別の局・別の時間で録ったものを1つにする）。"""
+    enabled: bool = True
+    action: str = 'move'                   # move: 重複を quarantine_dir へ移す / report: 判定を履歴に残すだけ
+    window_days: int = 7                   # 放送開始がこの日数以内の、別の局の録音と比べる
+    compare_seconds: int = 180             # 先頭から比べる長さ
+    max_offset_seconds: int = 60           # 局ごとの開始のずれとして探す幅
+    max_ber: float = 0.35                  # 全体のビット誤り率がこれ以下（補助。主な基準は一致ブロック率）
+    block_ber: float = 0.30                # 約3秒のブロックの一致とみなすビット誤り率
+    min_match_ratio: float = 0.7           # 一致ブロックの割合がこれ以上
+    min_overlap_seconds: int = 90          # 比べられた長さがこれ以上
+    max_duration_diff_seconds: int = 120   # 録音の長さの差がこれ以下
+    quarantine_dir: Path = Path('./service_data/duplicates')
+    quarantine_days: int = 30              # 移した重複をこの日数後に削除する。0 なら削除しない
+
+
+@dataclass
 class ServerConfig:
     host: str = '0.0.0.0'
     port: int = 8765
@@ -89,6 +106,7 @@ class Config:
     fetch: FetchConfig = field(default_factory=FetchConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     history: HistoryConfig = field(default_factory=HistoryConfig)
+    dedupe: DedupeConfig = field(default_factory=DedupeConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
 
@@ -101,7 +119,7 @@ def _build(cls, data: dict | None):
             continue
         value = data.pop(name)
         sub = {
-            'fetch': FetchConfig, 'recording': RecordingConfig, 'history': HistoryConfig,
+            'fetch': FetchConfig, 'recording': RecordingConfig, 'history': HistoryConfig, 'dedupe': DedupeConfig,
             'notify': NotifyConfig, 'server': ServerConfig, 'email': EmailConfig, 'slack': SlackConfig,
         }.get(name)
         if sub is not None and isinstance(value, dict):
@@ -128,6 +146,8 @@ def load(path: Path | None = None, env: dict | None = None) -> Config:
         p = getattr(cfg, name)
         if not p.is_absolute():
             setattr(cfg, name, (base / p).resolve())
+    if not cfg.dedupe.quarantine_dir.is_absolute():
+        cfg.dedupe.quarantine_dir = (base / cfg.dedupe.quarantine_dir).resolve()
     cfg.radiko_email = env.get('RADIKO_EMAIL', cfg.radiko_email) or ''
     cfg.radiko_pw = env.get('RADIKO_PW', cfg.radiko_pw) or ''
     cfg.notify.email.password = env.get('SMTP_PASSWORD', cfg.notify.email.password) or ''
@@ -146,5 +166,9 @@ def validate(cfg: Config) -> None:
         raise ValueError(f'notify.method は none / email / slack: {cfg.notify.method}')
     if cfg.history.retention_days < 1:
         raise ValueError('history.retention_days は 1 以上')
+    if cfg.dedupe.action not in ('move', 'report'):
+        raise ValueError(f'dedupe.action は move / report: {cfg.dedupe.action}')
+    if cfg.dedupe.quarantine_days < 0:
+        raise ValueError('dedupe.quarantine_days は 0 以上')
     if not cfg.recording.retry_intervals_minutes:
         raise ValueError('recording.retry_intervals_minutes は1つ以上')

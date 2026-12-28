@@ -102,7 +102,7 @@ def test_plan_excludes_bundled_broadcast_reserved_by_other_rule():
     rules = [rule(1, word_cond(), bundle_overlaps=True),
              rule(2, {'and': [{'field': 'station', 'op': 'exact', 'value': 'OBC'},
                               {'field': 'title', 'op': 'contains', 'value': '三四郎'}]}, priority=10)]
-    entries = planner.plan(ps, rules, [], NOW, S)
+    entries = planner.plan(planner.Matcher(planner.ProgramList(ps), NOW, S), rules, [])
     obc = ('OBC', '20260106010000', '20260106030000')
     assert obc in entries                                  # OBC は決め打ちルールで別に録る
     sbc = entries[('SBC', '20260106010000', '20260106043000')]

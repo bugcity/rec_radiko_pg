@@ -111,3 +111,59 @@ def describe(cond: dict) -> str:
     if 'not' in cond:
         return 'NOT ' + describe(cond['not'])
     return f'{cond["field"]} {cond["op"]} {cond["value"]!r}'
+
+
+# ---- SQL での絞り込み ----
+# 条件の定義は evaluate（Python）だけ。SQL は候補を絞るためだけに使う。
+# narrow_sql は「一致するものをすべて含む」条件（上界）を作る。候補をこれで絞ってから evaluate で判定する。
+# regex 以外の葉は正規化済みの列（column(field) が返す列。列の値は normalize(フィールド値)）で
+# match_text と同じ比較になるので、上界と下界が一致する。regex の葉は SQL にしない
+# （上界は「すべて」、下界は「なし」）。NOT の下は子の下界を否定したものが上界になる。
+
+_TRUE = ('1', [])
+_FALSE = ('0', [])
+
+
+def _leaf_sql(cond: dict, column: Callable[[str], str], upper: bool) -> tuple[str, list]:
+    if cond['op'] == 'regex':
+        return _TRUE if upper else _FALSE
+    v = normalize(cond['value'])
+    if not v:
+        return _FALSE
+    col = column(cond['field'])
+    if cond['op'] == 'exact':
+        return f'{col} = ?', [v]
+    if cond['op'] == 'contains':
+        return f'instr({col}, ?) > 0', [v]
+    if cond['op'] == 'prefix':
+        return f'substr({col}, 1, ?) = ?', [len(v), v]
+    raise ConditionError(f'unknown op: {cond["op"]}')
+
+
+def _bound_sql(cond: dict, column: Callable[[str], str], upper: bool) -> tuple[str, list]:
+    if 'and' in cond or 'or' in cond:
+        op = 'and' if 'and' in cond else 'or'
+        parts = [_bound_sql(c, column, upper) for c in cond[op]]
+        # 定数を畳む（regex だけの枝が絞り込みを消さないように）
+        absorbing, neutral = (_FALSE, _TRUE) if op == 'and' else (_TRUE, _FALSE)
+        if absorbing in parts:
+            return absorbing
+        parts = [p for p in parts if p != neutral]
+        if not parts:
+            return neutral
+        if len(parts) == 1:
+            return parts[0]
+        return '(' + f' {op.upper()} '.join(f'({s})' for s, _ in parts) + ')', [x for _, ps in parts for x in ps]
+    if 'not' in cond:
+        s, ps = _bound_sql(cond['not'], column, not upper)
+        if (s, ps) == _TRUE:
+            return _FALSE
+        if (s, ps) == _FALSE:
+            return _TRUE
+        return f'NOT ({s})', ps
+    return _leaf_sql(cond, column, upper)
+
+
+def narrow_sql(cond: dict, column: Callable[[str], str]) -> tuple[str, list]:
+    """条件に一致する行をすべて含む SQL 条件（WHERE 句の式）とその引数。"""
+    return _bound_sql(cond, column, True)

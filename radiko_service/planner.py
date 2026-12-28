@@ -23,12 +23,17 @@
   保存先・タグは採用ルールの設定を使う。
 - 連結: 採用元（ルールまたは同じ写し）・局・連結キーが同じで、間隔が
   multi_part_max_gap 以内に続く放送を1ファイルにまとめる。
+
+番組表は ProgramSource から読む。source.candidates は一致しうる番組（一致するものをすべて含む）を返し、
+一致の判定（上の定義）はここで行う。番組表サービス（programs.ProgramStore）は SQL で絞った候補を、
+ProgramList は持っている番組すべてを候補として返す。どちらでも結果は同じ。
 """
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Iterable, Protocol
 
 from . import conditions
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_OPEN_STATES, RES_SCHEDULED,
@@ -89,8 +94,29 @@ def episode_key(p: Program) -> tuple:
     return (episode_title(p.title), p.start, p.end)
 
 
-def rule_hits(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Program]:
-    """ルールの条件に一致する放送（局選択・束ねの前）。"""
+class ProgramSource(Protocol):
+    def candidates(self, condition: dict, since: str = '') -> list[Program]:
+        """条件に一致しうる番組（開始が since 以降）。一致するものはすべて含む。開始・局の順。"""
+
+    def get(self, key: BroadcastKey) -> Program | None: ...
+
+
+class ProgramList:
+    """番組のリストを番組表として使う（絞り込まず、すべてを候補にする）。"""
+
+    def __init__(self, programs: Iterable[Program]):
+        self.programs = sorted(programs, key=lambda p: (p.start, p.station))
+        self.by_key = {p.key: p for p in self.programs}
+
+    def candidates(self, condition: dict, since: str = '') -> list[Program]:
+        return [p for p in self.programs if p.start >= since]
+
+    def get(self, key: BroadcastKey) -> Program | None:
+        return self.by_key.get(key)
+
+
+def rule_hits(rule: Rule, programs: Iterable[Program], now: datetime, s: Settings) -> list[Program]:
+    """ルールの条件に一致する放送（局選択・束ねの前）。programs は候補（一致するものをすべて含む集合）。"""
     if not rule.enabled:
         return []
     after = s.recordable_after(now)
@@ -98,6 +124,11 @@ def rule_hits(rule: Rule, programs: list[Program], now: datetime, s: Settings) -
             if (not rule.active_from or p.start >= rule.active_from)
             and p.start > after
             and conditions.evaluate(rule.condition, p.field)]
+
+
+def hits_since(rule: Rule, now: datetime, s: Settings) -> str:
+    """一致しうる放送の開始の下限（rule_hits の時間の条件を含む、それより広い範囲）。"""
+    return max(rule.active_from, s.recordable_after(now))
 
 
 BUNDLE_SAME_EPISODE = 'same_episode'   # 同じ放送回が複数局にある（局選択）
@@ -122,15 +153,20 @@ def overlaps(a: Program, b: Program) -> bool:
     return a.start < b.end and b.start < a.end
 
 
-def rule_selection(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Selected]:
-    """ルールが予約する放送（局選択・束ねの後）と、束ねた元。開始順。"""
+def rule_selection(rule: Rule, programs: Iterable[Program], now: datetime, s: Settings) -> list[Selected]:
+    """ルールが予約する放送（局選択・束ねの後）と、束ねた元。開始順。programs は候補。"""
+    return select(rule, rule_hits(rule, programs, now, s))
+
+
+def select(rule: Rule, hits: list[Program]) -> list[Selected]:
+    """一致した放送から、ルールが予約する放送（局選択・束ねの後）と束ねた元を決める。開始順。"""
     rank = {st: i for i, st in enumerate(rule.preferred_stations)}
 
     def station_order(p: Program) -> tuple:
         return (rank.get(p.station, len(rank)), p.station)
 
     best: dict[tuple, Selected] = {}
-    for p in rule_hits(rule, programs, now, s):
+    for p in hits:
         k = episode_key(p)
         cur = best.get(k)
         if cur is None:
@@ -157,7 +193,7 @@ def rule_selection(rule: Rule, programs: list[Program], now: datetime, s: Settin
     return sorted(selected, key=lambda x: (x.program.start, x.program.station))
 
 
-def rule_matches(rule: Rule, programs: list[Program], now: datetime, s: Settings) -> list[Program]:
+def rule_matches(rule: Rule, programs: Iterable[Program], now: datetime, s: Settings) -> list[Program]:
     """ルールが予約する放送（局選択・束ねの後）。"""
     return [x.program for x in rule_selection(rule, programs, now, s)]
 
@@ -167,21 +203,47 @@ def bundled_dict(p: Program, reason: str, rule_id: int | None) -> dict:
             'reason': reason, 'rule_id': rule_id}
 
 
-def plan(programs: list[Program], rules: list[Rule], reservations: list[Reservation],
-         now: datetime, s: Settings) -> dict[BroadcastKey, Entry]:
+class Matcher:
+    """番組表に対するルールの一致と選択。同じ内容のルールは1回だけ計算する（dry-run の変更前・変更後・
+    一致一覧で、変わらないルールを計算し直さない）。"""
+
+    def __init__(self, source: ProgramSource, now: datetime, s: Settings):
+        self.source, self.now, self.settings = source, now, s
+        self._hits: dict[str, list[Program]] = {}
+        self._selection: dict[str, list[Selected]] = {}
+
+    @staticmethod
+    def _key(rule: Rule) -> str:
+        return json.dumps(rule.to_dict(), sort_keys=True, ensure_ascii=False)
+
+    def hits(self, rule: Rule) -> list[Program]:
+        k = self._key(rule)
+        if k not in self._hits:
+            cands = self.source.candidates(rule.condition, hits_since(rule, self.now, self.settings)) \
+                if rule.enabled else []
+            self._hits[k] = rule_hits(rule, cands, self.now, self.settings)
+        return self._hits[k]
+
+    def selection(self, rule: Rule) -> list[Selected]:
+        k = self._key(rule)
+        if k not in self._selection:
+            self._selection[k] = select(rule, self.hits(rule))
+        return self._selection[k]
+
+
+def plan(m: Matcher, rules: list[Rule], reservations: list[Reservation]) -> dict[BroadcastKey, Entry]:
     """録音すべき放送の集合。reservations は既存の予約（写しを持つものを拾うため）。"""
-    by_key = {p.key: p for p in programs}
     rules_by_id = {r.id: r for r in rules}
     entries: dict[BroadcastKey, Entry] = {}
     for rule in rules:
-        for x in rule_selection(rule, programs, now, s):
+        for x in m.selection(rule):
             e = entries.setdefault(x.program.key, Entry(key=x.program.key, program=x.program))
             e.rule_ids.append(rule.id)
             e.bundled.extend(bundled_dict(p, reason, rule.id) for p, reason in x.bundled)
     for res in reservations:
         if res.snapshot is None or res.key in entries or res.state not in RES_OPEN_STATES:
             continue
-        entries[res.key] = Entry(key=res.key, program=by_key.get(res.key), snapshot=res.snapshot,
+        entries[res.key] = Entry(key=res.key, program=m.source.get(res.key), snapshot=res.snapshot,
                                  adopted=Rule.from_dict(res.snapshot))
     for e in entries.values():
         if e.snapshot is None:

@@ -10,6 +10,10 @@
 - `skills/rec-radiko/SKILL.md` AI エージェント向けの手順書
 - `radiko_service/migrate.py` 現行 radio.yaml の取り込みと並行運用の比較
 - 状態はすべて SQLite（`db_path`）。Web UI と MCP は状態を持たない。
+- 番組表は番組表サービスレイヤー（`radiko_service/programs.py` の `ProgramStore`）が取得・保持・キャッシュする。予約生成・dry-run・検索・番組表表示はここから読む。
+  - ルールの条件は SQL（正規化済みの索引列 `n_<フィールド>`）で候補を絞り、一致の判定は Python（`conditions.evaluate`）で行う。正規表現の葉は SQL にしない（絞った後に Python で判定する）。
+  - 番組はメモリにキャッシュし、番組表の版（`meta.programs_version`）が変わったときだけ読み直す。CLI の `fetch` で別プロセスが書いても気付く。
+  - 索引列は置換設定（`title_replace`）と正規化の規則から作る。変えたら起動時に作り直す。
 
 ## セットアップ
 

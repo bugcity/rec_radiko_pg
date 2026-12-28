@@ -49,14 +49,23 @@ def test_recordable_window_is_the_deadline_definition():
     assert got == [p.start for p in ps if S.deadline(p.start) > NOW] == [starts[2]]
 
 
-def test_dry_run_reads_program_table_once(tmp_path):
+def test_dry_run_reads_program_table_through_store_without_reloading(tmp_path):
+    """dry-run は番組表サービス経由で番組表を読み、番組表が変わらない限りキャッシュを読み直さない。
+    全件は読まず、ルールごとに SQL で絞った候補だけを読む。変わらないルールの候補は1回だけ求める。"""
     svc, _ = make_service(tmp_path, {'LFR': [prog(title='オードリーのANN'), prog(title='他', start='20260106030000',
                                                                              end='20260106050000')]})
     svc.fetch_programs(sleep=lambda s: None)
     svc.add_rule(svc.rule_from_input(title_rule('LFR', 'オードリー')))
+    svc.add_rule(svc.rule_from_input(title_rule('LFR', '他')))
+    loads = svc.store.loads
     calls = []
-    orig = svc.programs
-    svc.programs = lambda *a, **kw: calls.append(a) or orig(*a, **kw)
-    d = svc.dry_run(svc.rule_from_input(title_rule('LFR', 'ANN')))
+    orig_all, orig_cand = svc.store.all, svc.store.candidates
+    svc.store.all = lambda *a, **kw: calls.append('all') or orig_all(*a, **kw)
+    svc.store.candidates = lambda cond, since='': calls.append(cond) or orig_cand(cond, since)
+    new = svc.rule_from_input(title_rule('LFR', 'ANN'))
+    d = svc.dry_run(new)
     assert [m['title'] for m in d['matches']] == ['オードリーのANN']
-    assert calls == [()]
+    # 既存2ルール（変更前・変更後で共通）と新しいルールで 3 回。全件読み（all）はしない
+    assert sorted(map(str, calls)) == sorted(map(str, [r.condition for r in svc.db.rules()] + [new.condition]))
+    svc.dry_run(new)
+    assert svc.store.loads == loads

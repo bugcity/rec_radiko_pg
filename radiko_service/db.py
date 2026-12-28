@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .models import Program, Reservation, Rule, BroadcastKey
+from .models import Reservation, Rule, BroadcastKey
 from .templates import without_artist
 
 SCHEMA = """
@@ -35,9 +35,20 @@ CREATE TABLE IF NOT EXISTS programs (
     img TEXT NOT NULL DEFAULT '',
     genre TEXT NOT NULL DEFAULT '',
     ts_ng INTEGER NOT NULL DEFAULT 0,
+    -- 条件判定の索引列（normalize(フィールド値)）。作るのは programs.ProgramStore
+    n_title TEXT NOT NULL DEFAULT '',
+    n_pfm TEXT NOT NULL DEFAULT '',
+    n_desc TEXT NOT NULL DEFAULT '',
+    n_station TEXT NOT NULL DEFAULT '',
+    n_weekday TEXT NOT NULL DEFAULT '',
+    n_time TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (station, start, end)
 );
 CREATE INDEX IF NOT EXISTS programs_start ON programs(start);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -108,6 +119,7 @@ ADDED_COLUMNS = (
     ('rules', 'bundle_overlaps', 'INTEGER NOT NULL DEFAULT 0'),
     ('reservations', 'bundled', "TEXT NOT NULL DEFAULT '[]'"),
     ('history', 'tags', "TEXT NOT NULL DEFAULT '{}'"),
+    *(('programs', f'n_{f}', "TEXT NOT NULL DEFAULT ''") for f in ('title', 'pfm', 'desc', 'station', 'weekday', 'time')),
 )
 
 
@@ -125,6 +137,7 @@ class Database:
             cols = {r['name'] for r in self._conn.execute(f'PRAGMA table_info({table})')}
             if column not in cols:
                 self._conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {decl}')
+        self._conn.execute('CREATE INDEX IF NOT EXISTS programs_n_station ON programs(n_station, start)')
         self._lock = threading.RLock()
         self._depth = 0
         self.drop_fixed_artist()
@@ -169,6 +182,21 @@ class Database:
             if self._depth == 0:
                 self._conn.execute('COMMIT')
 
+    @contextmanager
+    def snapshot(self) -> Iterator[sqlite3.Connection]:
+        """読み取りを1つの版で揃える（WAL の読み取りトランザクション）。tx の中ならその tx を使う。"""
+        with self._lock:
+            if self._depth:
+                yield self._conn
+                return
+            self._conn.execute('BEGIN')
+            self._depth += 1
+            try:
+                yield self._conn
+            finally:
+                self._depth -= 1
+                self._conn.execute('COMMIT')
+
     def q(self, sql: str, params: Iterable = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(sql, tuple(params)).fetchall()
@@ -188,19 +216,7 @@ class Database:
     def stations(self) -> list[dict]:
         return [dict(r) for r in self.q('SELECT * FROM stations ORDER BY sort_order, id')]
 
-    # ---- programs ----
-    def replace_station_programs(self, station: str, programs: list[Program]) -> None:
-        """局の番組表を radiko の取得結果で置き換える（保持範囲を radiko に合わせる）。"""
-        with self.tx() as c:
-            c.execute('DELETE FROM programs WHERE station = ?', (station,))
-            c.executemany(
-                'INSERT OR REPLACE INTO programs (station, start, end, raw_title, pfm, desc, info, url, img, genre, ts_ng)'
-                ' VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                [(p.station, p.start, p.end, p.raw_title or p.title, p.pfm, p.desc, p.info, p.url, p.img, p.genre, p.ts_ng)
-                 for p in programs])
-
-    def program_rows(self, where: str = '', params: Iterable = ()) -> list[sqlite3.Row]:
-        return self.q(f'SELECT * FROM programs {where} ORDER BY start, station', params)
+    # programs 表は programs.ProgramStore が読み書きする
 
     # ---- rules ----
     @staticmethod

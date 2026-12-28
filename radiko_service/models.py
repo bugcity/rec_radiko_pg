@@ -29,8 +29,9 @@ def strip_html(text: str) -> str:
     return unescape(re.sub(r'<[^>]+>', '', text)).strip()
 
 
-@dataclass
+@dataclass(frozen=True)
 class Program:
+    """番組表の1放送。番組表サービスのキャッシュを皆で共有するので変更できない。"""
     station: str
     start: str
     end: str

@@ -10,15 +10,14 @@ from datetime import datetime, timedelta
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-import requests
-
 from . import conditions, planner, templates
 from .config import Config
 from .db import Database
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_CANCELLED, RES_DONE, RES_FAILED,
                      RES_OPEN_STATES, RES_RECORDING, RES_SCHEDULED, TIME_FMT, parse_time, strip_html)
 from .notifier import Notifier
-from .radiko_api import RadikoClient, apply_replace
+from .programs import ProgramStore
+from .radiko_api import RadikoClient
 from .text import series_key as make_series_key, title_key as make_title_key
 from .recorder import Recorder, RecordError
 
@@ -43,7 +42,8 @@ class Service:
         self.cfg = cfg
         self.db = db
         self.notifier = notifier or Notifier(cfg.notify)
-        self.client = client or RadikoClient(timeout=cfg.fetch.timeout_seconds)
+        # 番組表（取得・保持・キャッシュ）はこのレイヤーに任せる。番組表はすべてここから読む
+        self.store = ProgramStore(cfg, db, client)
         tz = ZoneInfo(cfg.timezone)
         self.clock = clock or (lambda: datetime.now(tz).replace(tzinfo=None))
         self.settings = planner.Settings(
@@ -64,39 +64,16 @@ class Service:
 
     # ================= 番組表 =================
 
-    def refresh_stations(self) -> int:
-        rows = self.client.station_list()
-        self.db.upsert_stations(rows)
-        return len(rows)
-
-    def fetch_targets(self) -> list[str]:
-        if self.cfg.fetch.stations == 'all':
-            return [s['id'] for s in self.db.stations()]
-        return list(self.cfg.fetch.stations)
+    @property
+    def client(self) -> RadikoClient:
+        return self.store.client
 
     def fetch_programs(self, stations: list[str] | None = None, sleep: Callable[[float], None] = time.sleep) -> dict:
         """番組表を取得して保存し、予約を作り直す。局ごとの失敗は他局を止めない。"""
         started = self.now_str()
-        if not self.db.stations():
-            try:
-                self.refresh_stations()
-            except (requests.RequestException, ValueError) as e:
-                logger.error(f'局一覧の取得に失敗: {e}')
-        targets = stations if stations is not None else self.fetch_targets()
-        errors: dict[str, str] = {}
-        ok = 0
-        for i, st in enumerate(targets):
-            if i and self.cfg.fetch.request_interval_seconds:
-                sleep(self.cfg.fetch.request_interval_seconds)
-            try:
-                progs = self.client.weekly(st, {})
-            except Exception as e:  # noqa: BLE001 ネットワーク・XML 不正など、局単位で記録して続ける
-                logger.error(f'[{st}] 番組表取得エラー: {e}')
-                errors[st] = str(e)
-                continue
-            self.db.replace_station_programs(st, progs)
-            ok += 1
-        result = {'started_at': started, 'finished_at': self.now_str(), 'stations': len(targets),
+        got = self.store.fetch(stations, sleep)
+        ok, errors = got['ok'], got['errors']
+        result = {'started_at': started, 'finished_at': self.now_str(), 'stations': got['stations'],
                   'ok': ok, 'errors': errors}
         self.db.set_health('fetch', result)
         if ok:
@@ -119,24 +96,14 @@ class Service:
         last = (self.db.health().get('fetch') or {}).get('finished_at')
         return not last or parse_time(last) <= self.now() - timedelta(minutes=self.cfg.fetch.interval_minutes)
 
-    def _program(self, row) -> Program:
-        return Program(station=row['station'], start=row['start'], end=row['end'],
-                       title=apply_replace(row['raw_title'], self.cfg.title_replace), raw_title=row['raw_title'],
-                       pfm=row['pfm'], desc=row['desc'], info=row['info'], url=row['url'], img=row['img'],
-                       genre=row['genre'], ts_ng=row['ts_ng'])
-
-    def programs(self, where: str = '', params=()) -> list[Program]:
-        return [self._program(r) for r in self.db.program_rows(where, params)]
-
     def program(self, key: BroadcastKey) -> Program | None:
-        found = self.programs('WHERE station = ? AND start = ? AND end = ?', key)
-        return found[0] if found else None
+        return self.store.get(key)
 
     def guide(self, station: str, date: str) -> list[dict]:
         """番組表（局・日付）。radiko と同じく 5 時で日付を区切る。"""
         day = datetime.strptime(date, '%Y%m%d') + timedelta(hours=5)
         lo, hi = day.strftime(TIME_FMT), (day + timedelta(days=1)).strftime(TIME_FMT)
-        progs = self.programs('WHERE station = ? AND end > ? AND start < ?', (station, lo, hi))
+        progs = self.store.select('WHERE station = ? AND end > ? AND start < ?', (station, lo, hi))
         return self._with_reservation(progs)
 
     def search(self, query: str = '', fields: list[str] | None = None, stations: list[str] | None = None,
@@ -146,15 +113,15 @@ class Service:
             self._validate_condition(condition)
         fields = fields or ['title', 'pfm']
         now = self.now_str()
-        out = []
-        for p in self.programs('WHERE end > ?', (self._window_start(),)):
-            if stations and p.station not in stations:
-                continue
-            if query and not any(conditions.match_text('contains', query, p.field(f)) for f in fields):
-                continue
-            if condition is not None and not conditions.evaluate(condition, p.field):
-                continue
-            out.append(p)
+        # 検索の定義は「query がいずれかの fields に含まれる AND condition」。番組表サービスで候補を絞り、ここで判定する
+        parts = ([{'or': [{'field': f, 'op': 'contains', 'value': query} for f in fields]}] if query else []) \
+            + ([condition] if condition is not None else [])
+        cond = {'and': parts} if parts else None
+        window = self._window_start()
+        cands = self.store.candidates(cond) if cond else self.store.all()
+        out = [p for p in cands
+               if p.end > window and (not stations or p.station in stations)
+               and (cond is None or conditions.evaluate(cond, p.field))]
         out.sort(key=lambda p: (p.end <= now, p.start, p.station))
         return self._with_reservation(out[:limit])
 
@@ -204,17 +171,16 @@ class Service:
 
     # ================= 予約生成 =================
 
-    def _plan(self, rules: list[Rule], reservations: list[Reservation],
-              programs: list[Program] | None = None) -> dict[BroadcastKey, planner.Entry]:
-        return planner.plan(self.programs() if programs is None else programs, rules, reservations,
-                            self.now(), self.settings)
+    def matcher(self) -> planner.Matcher:
+        """番組表サービスを番組表とするルールの一致と選択。1回の計算（予約生成・dry-run）ごとに作る。"""
+        return planner.Matcher(self.store, self.now(), self.settings)
 
     def regenerate(self, rules: list[Rule] | None = None, keep: dict[BroadcastKey, dict] | None = None) -> dict:
         with self.lock:
             # 期限を過ぎた予約は生成より先に失敗として確定させる（黙って消さないため）
             self.expire()
             existing = self.db.reservations()
-            entries = self._plan(rules if rules is not None else self.db.rules(), existing)
+            entries = planner.plan(self.matcher(), rules if rules is not None else self.db.rules(), existing)
             save, delete = planner.apply(entries, existing, keep)
             now = self.now_str()
             with self.db.tx():
@@ -303,17 +269,16 @@ class Service:
             after_rules.sort(key=lambda r: r.id)
             existing_list = self.db.reservations()
             existing = {r.key: r for r in existing_list}
-            # 番組表は1回だけ読み、変更前・変更後・一致一覧で同じものを使う
-            program_list = self.programs()
-            before = self._plan(current, existing_list, program_list)
-            after = self._plan(after_rules, existing_list, program_list)
+            # 変更前・変更後・一致一覧で同じ Matcher を使う（変わらないルールの一致は1回だけ求める）
+            m = self.matcher()
+            before = planner.plan(m, current, existing_list)
+            after = planner.plan(m, after_rules, existing_list)
             imp = planner.impact(before, after, existing)
-            programs = {p.key: p for p in program_list}
             rule_names = {r.id: r.name for r in after_rules} | {r.id: r.name for r in current}
             return {
                 'rule': rule.to_dict() if rule is not None else None,
                 'description': conditions.describe(rule.condition) if rule is not None else None,
-                'matches': self._match_report(rule, after, existing, programs, rule_names) if rule is not None else [],
+                'matches': self._match_report(m, rule, after, existing, rule_names) if rule is not None else [],
                 'impact': {
                     'added': [self._entry_brief(after[k], existing.get(k), rule_names) for k in imp.added],
                     'removed': [self._entry_brief(before[k], existing.get(k), rule_names) for k in imp.removed],
@@ -323,7 +288,7 @@ class Service:
                          'adopted_after': {'id': a, 'name': rule_names.get(a)}}
                         for k, b, a in imp.adopted_changed],
                 },
-                'duplicates': self._duplicates(after, programs),
+                'duplicates': self._duplicates(after),
             }
 
     def _next_rule_id(self, rules: list[Rule]) -> int:
@@ -337,13 +302,13 @@ class Service:
                 'adopted_rule': {'id': e.adopted_rule_id, 'name': e.adopted.name if e.adopted else None},
                 'bundled': e.bundled}
 
-    def _match_report(self, rule: Rule, after: dict, existing: dict, programs: dict, names: dict) -> list[dict]:
+    def _match_report(self, m: planner.Matcher, rule: Rule, after: dict, existing: dict, names: dict) -> list[dict]:
         """dry-run: このルールの一致一覧。保存先・連結・採用・局選択を添える。"""
-        now = self.now()
-        selected = planner.rule_selection(rule, list(programs.values()), now, self.settings)
+        now = m.now
+        selected = m.selection(rule)
         selected_keys = {x.program.key for x in selected}
         bundled_into = {b.key: (x.program, reason) for x in selected for b, reason in x.bundled}
-        hits = planner.rule_hits(rule, list(programs.values()), now, self.settings)
+        hits = m.hits(rule)
         groups = planner.group_items(planner.items_from_entries(after), self.settings)
         group_of = {it.key: g for g in groups for it in g}
         out = []
@@ -376,14 +341,13 @@ class Service:
             out.append(d)
         return out
 
-    def _duplicates(self, entries: dict, programs: dict) -> list[dict]:
+    def _duplicates(self, entries: dict) -> list[dict]:
         """同じ放送回が複数局で予約されているもの（ルール間の競合）。"""
         by_ep: dict[tuple, list] = {}
-        for k in entries:
-            p = programs.get(k)
-            if p:
-                by_ep.setdefault(planner.episode_key(p), []).append(entries[k])
-        return [{'title': programs[es[0].key].title, 'start': es[0].key[1], 'end': es[0].key[2],
+        for e in entries.values():
+            if e.program:
+                by_ep.setdefault(planner.episode_key(e.program), []).append(e)
+        return [{'title': es[0].program.title, 'start': es[0].key[1], 'end': es[0].key[2],
                  'stations': [{'station': e.key[0], 'adopted_rule': e.adopted.name} for e in es]}
                 for es in by_ep.values() if len(es) > 1]
 
@@ -479,7 +443,7 @@ class Service:
                 ev.append({'history_id': h['id'], 'title': h['title'], 'start': h['start'], 'station': h['station']})
             return ev[:5]
 
-        for p in self.programs('WHERE start > ?', (now,)):
+        for p in self.store.select('WHERE start > ?', (now,)):
             if p.key in reserved or make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series:
                 continue
             hits = [name for name in frequent if conditions.match_text('contains', name, p.pfm)]
@@ -772,7 +736,7 @@ class Service:
             'scheduler': {'ok': sched_ok, 'heartbeat': beat, 'last_error': h.get('scheduler_error')},
             'regenerate': h.get('regenerate'),
             'reservations': counts,
-            'programs': self.db.q('SELECT COUNT(*) AS n FROM programs')[0]['n'],
+            'programs': self.store.count(),
             'stale_rules': stale,
         }
 

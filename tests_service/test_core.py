@@ -170,10 +170,10 @@ def test_adoption_by_priority_then_id():
     ps = [program(title='オードリーのANN', pfm='オードリー')]
     r1 = rule(1, contains('オードリー', 'pfm'))
     r2 = rule(2, contains('オードリーのANN'), priority=10)
-    e = planner.plan(ps, [r1, r2], [], NOW, S)[ps[0].key]
+    e = planner.plan(planner.Matcher(planner.ProgramList(ps), NOW, S), [r1, r2], [])[ps[0].key]
     assert e.rule_ids == [1, 2] and e.adopted.id == 2
     r2.priority = 0
-    e = planner.plan(ps, [r1, r2], [], NOW, S)[ps[0].key]
+    e = planner.plan(planner.Matcher(planner.ProgramList(ps), NOW, S), [r1, r2], [])[ps[0].key]
     assert e.adopted.id == 1
 
 
@@ -183,7 +183,7 @@ def test_concat_groups_contiguous_parts_of_same_source():
           program(title='ナイツ ザ・ラジオショー 3時台', start='20260106151000', end='20260106153000'),
           program(title='ナイツ ザ・ラジオショー 4時台', start='20260106160000', end='20260106170000')]  # 30分空く
     r = rule(1, contains('ナイツ'), template={'filename': 'ナイツ_%Y%m%d', 'storage_dir': 'ナイツ/%Y'})
-    entries = planner.plan(ps, [r], [], NOW, S)
+    entries = planner.plan(planner.Matcher(planner.ProgramList(ps), NOW, S), [r], [])
     groups = planner.group_items(planner.items_from_entries(entries), S)
     assert [len(g) for g in groups] == [3, 1]
     assert planner.render_group(groups[0], S)['filename'] == 'ナイツ_20260106.m4a'
@@ -193,10 +193,10 @@ def test_concat_needs_same_series_key_unless_rule_sets_it():
     ps = [program(title='番組A', start='20260106130000', end='20260106140000'),
           program(title='番組B', start='20260106140000', end='20260106150000')]
     r = rule(1, {'or': [contains('番組A'), contains('番組B')]})
-    groups = planner.group_items(planner.items_from_entries(planner.plan(ps, [r], [], NOW, S)), S)
+    groups = planner.group_items(planner.items_from_entries(planner.plan(planner.Matcher(planner.ProgramList(ps), NOW, S), [r], [])), S)
     assert [len(g) for g in groups] == [1, 1]
     r.series_key = '番組'
-    groups = planner.group_items(planner.items_from_entries(planner.plan(ps, [r], [], NOW, S)), S)
+    groups = planner.group_items(planner.items_from_entries(planner.plan(planner.Matcher(planner.ProgramList(ps), NOW, S), [r], [])), S)
     assert [len(g) for g in groups] == [2]
 
 

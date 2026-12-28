@@ -2,6 +2,7 @@
 
   python -m radiko_service.migrate convert radio.yaml            # ルールに変換して表示（何も書き込まない）
   python -m radiko_service.migrate import  radio.yaml [--apply]  # サービスに dry-run（--apply で追加）
+  python -m radiko_service.migrate import  radio.yaml --redo [--apply]  # 移行済みのワードルールを置き換える
   python -m radiko_service.migrate compare radio.yaml            # 現行版とサービスの予約予定を比べる
   python -m radiko_service.migrate compare-files 現行storage サービスstorage --since YYYYMMDD
 
@@ -9,10 +10,16 @@
   番組決め打ち  → AND(局, 番組名[radiko_title と radiko_aliases の OR], 曜日)。演算子は title_match_mode。
                   保存先・タグはそのまま（ただし artist は移さない。放送ごとの出演者で決まる。
                   ほかの項目の {artist} は固定の値に置き換える）。series_key は連結キーへ。priority 10（現行は決め打ちがワードに優先）。
-  ワード検索    → AND(局の OR, ワードごとに 番組名 OR 出演者)。演算子は words_by_mode のキー。priority 0。
-  preferred_station_by_word → 条件ではなく局選択。優先局が同じワードごとにルールを分け、preferred_stations に入れる。
+  ワード検索    → ワードごとに1ルール: AND(局の OR, 番組名 OR 出演者)。名前は「ワード: {ワード}」。
+                  演算子は words_by_mode のキー（同じワードが複数の演算子にあれば、その葉をすべて OR に入れる）。priority 0。
+  preferred_station_by_word → 条件ではなく局選択。そのワードのルールの preferred_stations に入れる。
                   ワードルールには bundle_overlaps を付ける（現行の「同日・同一ワードで最長1件」の後継。
                   時間が重なり同じワードに一致した放送だけを最長の1件に束ねる）。
+  移行のやり直し（import --redo）: 移行済みのワードルール（名前が「ワード: 」で始まるもの。以前の版が
+                  複数ワードを1つにまとめたものを含む）を、今の変換結果のワードルールに置き換える。
+                  決め打ちルールは同名があれば触らない。置き換えは「新しいルールを足す → 同名は更新 →
+                  残りの古いルールを消す」の順で行い、予約は参照が移るだけで消えない（取消も残る）。
+                  新しいワードルールの active_from・enabled は、そのワードを含んでいた古いルールから引き継ぐ。
   key_strip_regex / replace → サービスの設定（service.yaml の key_strip_regex / title_replace）。変換結果に表示する。
   active_from   → 既定は変換時刻（今後の放送だけ）。--last-record-at を渡すと、決め打ちルールは
                   last_record_at.yaml の最終録音より後から。
@@ -33,6 +40,7 @@ from .models import TIME_FMT, parse_time
 from .templates import without_artist
 from .text import series_key as make_series_key
 
+WORD_RULE_PREFIX = 'ワード: '   # 移行で作るワードルールの名前（やり直しで置き換える対象の目印）
 WEEKDAY = {'月曜日': '月', '火曜日': '火', '水曜日': '水', '木曜日': '木', '金曜日': '金', '土曜日': '土', '日曜日': '日'}
 
 
@@ -59,7 +67,7 @@ def _word_leaves(words_by_mode: dict, only: set[str] | None = None) -> list[dict
     out = []
     for mode, words in words_by_mode.items():
         for w in words:
-            if only is not None and w not in only:
+            if only is not None and str(w) not in only:
                 continue
             out += [{'field': 'title', 'op': mode, 'value': str(w)}, {'field': 'pfm', 'op': mode, 'value': str(w)}]
     return out
@@ -71,28 +79,25 @@ def convert(radio: list[dict], now: str, last_record_at: dict | None = None) -> 
     # 現行版は正規化した連結キーで記録している。表記の差で引き損ねないよう同じ規則で正規化して引く
     latest = {make_series_key(str(k), settings['key_strip_regex']): str(v) for k, v in (last_record_at or {}).items()}
     rules, notes = [], []
+    names: set[str] = set()
     dropped_artist = 0
     for i, cf in enumerate(radio):
         if 'words_by_mode' in cf:
             stations = cf.get('stations', [])
-            prefs: dict[str, list[str]] = {}
-            for word, st in (cf.get('preferred_station_by_word') or {}).items():
+            pref_by_word = {str(w): st for w, st in (cf.get('preferred_station_by_word') or {}).items()}
+            for w, st in pref_by_word.items():
                 if st not in stations:
                     notes.append(f'#{i}: 優先局 {st} が stations にない（現行版と同じく優先局として扱う）')
-                prefs.setdefault(st, []).append(word)
             st_cond = _or([{'field': 'station', 'op': 'exact', 'value': s} for s in stations])
-            preferred_words = {w for ws in prefs.values() for w in ws}
-            all_words = {str(w) for ws in cf['words_by_mode'].values() for w in ws}
-            groups = [(sorted(all_words - preferred_words), [])] + [(sorted(ws), [st]) for st, ws in sorted(prefs.items())]
-            for words, pref in groups:
-                if not words:
-                    continue
-                leaves = _word_leaves(cf['words_by_mode'], set(words))
-                name = 'ワード: ' + '、'.join(words[:3]) + (f' ほか{len(words) - 3}語' if len(words) > 3 else '')
-                if pref:
-                    name += f'（{pref[0]} 優先）'
-                rules.append({'name': name, 'condition': _and([st_cond, _or(leaves)]), 'template': {},
-                              'series_key': '', 'preferred_stations': pref, 'priority': 0,
+            words = list(dict.fromkeys(str(w) for ws in cf['words_by_mode'].values() for w in ws))
+            for word in words:
+                pref = [pref_by_word[word]] if word in pref_by_word else []
+                name = WORD_RULE_PREFIX + word
+                if name in names:
+                    name += f' #{i}'
+                names.add(name)
+                rules.append({'name': name, 'condition': _and([st_cond, _or(_word_leaves(cf['words_by_mode'], {word}))]),
+                              'template': {}, 'series_key': '', 'preferred_stations': pref, 'priority': 0,
                               'bundle_overlaps': True, 'active_from': now})
             continue
         if 'station' not in cf:
@@ -142,24 +147,120 @@ def call(c: httpx.Client, method: str, path: str, **kw):
     return r.json()
 
 
-def do_import(c: httpx.Client, rules: list[dict], apply: bool, out=sys.stdout) -> int:
-    existing = {r['name'] for r in call(c, 'GET', '/api/rules')}
-    dup = [r['name'] for r in rules if r['name'] in existing]
+def _leaf_values(node: dict) -> set[str]:
+    """条件木の番組名・出演者の葉の値。"""
+    if 'field' in node:
+        return {str(node['value'])} if node['field'] in ('title', 'pfm') else set()
+    children = node['not'] if 'not' in node else node.get('and', node.get('or', []))
+    return set().union(*(_leaf_values(n) for n in (children if isinstance(children, list) else [children])))
+
+
+def _is_word_rule(r: dict) -> bool:
+    return r['name'].startswith(WORD_RULE_PREFIX)
+
+
+def plan_redo(rules: list[dict], existing: list[dict]) -> tuple[list[dict], list[tuple[int, dict]], list[dict], list[str]]:
+    """移行のやり直し。戻り値は (追加するルール, (更新するルール id, ルール), 消すルール, 触らない決め打ちの名前)。
+
+    置き換え対象は既存の移行ワードルール（名前が WORD_RULE_PREFIX で始まる）。新しいワードルールは、
+    そのワードを番組名・出演者の値に含む古いルールから active_from（最も早いもの）と enabled（どれかが有効なら有効）
+    を引き継ぐ。決め打ちルールは同名があればそのまま。
+    """
+    old = [r for r in existing if _is_word_rule(r)]
+    by_name = {r['name']: r for r in existing}
+    add, update, untouched = [], [], []
+    for r in rules:
+        if not _is_word_rule(r):
+            if r['name'] in by_name:
+                untouched.append(r['name'])
+            else:
+                add.append(r)
+            continue
+        words = _leaf_values(r['condition'])
+        src = [o for o in old if words & _leaf_values(o['condition'])]
+        if src:
+            r = {**r, 'active_from': min(o['active_from'] for o in src), 'enabled': any(o['enabled'] for o in src)}
+        same = by_name.get(r['name'])
+        if same is not None and _is_word_rule(same):
+            update.append((same['id'], r))
+        else:
+            add.append(r)
+    updated = {i for i, _ in update}
+    remove = [o for o in old if o['id'] not in updated]
+    return add, update, remove, untouched
+
+
+def _reserved_keys(matches: list[dict]) -> set[tuple]:
+    """dry-run の一致のうち、このルールが由来になる放送（採用されるか、ほかのルールが採用）。"""
+    return {(m['station'], m['start'], m['end']) for m in matches if m['status'] in ('adopted', 'other_rule_adopted')}
+
+
+def _print_dry_run(r: dict, d: dict, out, label: str = '') -> None:
+    adopted = [m for m in d['matches'] if m['status'] == 'adopted']
+    print(f'- {label}{r["name"]}: 一致 {len(d["matches"])} / このルールで録る {len(adopted)}', file=out)
+    for m in adopted[:3]:
+        print(f'    {m["start"][:8]} {m["start"][8:12]} [{m["station"]}] {m["title"]} -> {m["output"]["path"]}', file=out)
+
+
+def do_import(c: httpx.Client, rules: list[dict], apply: bool, out=sys.stdout, redo: bool = False) -> int:
+    existing = call(c, 'GET', '/api/rules')
+    if redo:
+        return _do_redo(c, rules, existing, apply, out)
+    names = {r['name'] for r in existing}
+    dup = [r['name'] for r in rules if r['name'] in names]
     if dup and apply:
-        print(f'同名のルールがすでにある（二重取り込み防止のため中止）: {dup}', file=out)
+        print(f'同名のルールがすでにある（二重取り込み防止のため中止。移行のやり直しは --redo）: {dup}', file=out)
         return 1
     for r in rules:
-        d = call(c, 'POST', '/api/rules/dry-run', json={'rule': r})
-        adopted = [m for m in d['matches'] if m['status'] == 'adopted']
-        print(f'- {r["name"]}: 一致 {len(d["matches"])} / このルールで録る {len(adopted)}', file=out)
-        for m in adopted[:3]:
-            print(f'    {m["start"][:8]} {m["start"][8:12]} [{m["station"]}] {m["title"]} -> {m["output"]["path"]}', file=out)
+        _print_dry_run(r, call(c, 'POST', '/api/rules/dry-run', json={'rule': r}), out)
     if apply:
         for r in rules:
             call(c, 'POST', '/api/rules', json={'rule': r})
         print(f'{len(rules)} 件のルールを追加した', file=out)
     else:
         print('（dry-run のみ。追加するには --apply）', file=out)
+    return 0
+
+
+def _do_redo(c: httpx.Client, rules: list[dict], existing: list[dict], apply: bool, out) -> int:
+    add, update, remove, untouched = plan_redo(rules, existing)
+    old_ids = {r['id'] for r in existing if _is_word_rule(r)}
+    print(f'移行のやり直し: 古いワードルール {len(old_ids)} 件 → 新しいワードルール '
+          f'{sum(_is_word_rule(r) for r in add) + len(update)} 件', file=out)
+    for o in remove:
+        print(f'- 消す: {o["name"]}', file=out)
+    for n in untouched:
+        print(f'- 触らない（同名の決め打ちがある）: {n}', file=out)
+    kept: set[tuple] = set()
+    for r in add:
+        d = call(c, 'POST', '/api/rules/dry-run', json={'rule': r})
+        kept |= _reserved_keys(d['matches'])
+        _print_dry_run(r, d, out, '追加: ')
+    for rid, r in update:
+        d = call(c, 'POST', '/api/rules/dry-run', json={'rule': r, 'replace_id': rid})
+        kept |= _reserved_keys(d['matches'])
+        _print_dry_run(r, d, out, '更新: ')
+    # 影響範囲: 由来が古いワードルールだけの予約のうち、新しいルールのどれにも一致しないものは消える
+    lost = []
+    for u in call(c, 'GET', '/api/upcoming', params={'include_cancelled': True}):
+        for part in u['parts']:
+            key = (part['station'], part['start'], part['end'])
+            if part['rule_ids'] and set(part['rule_ids']) <= old_ids and key not in kept:
+                lost.append(part)
+    print(f'消える予約 {len(lost)} 件', file=out)
+    for p in lost:
+        print(f'    {p["start"][:8]} {p["start"][8:12]} [{p["station"]}] {p["title"]}', file=out)
+    if not apply:
+        print('（dry-run のみ。置き換えるには --apply）', file=out)
+        return 0
+    # 足してから消す: 予約は新しいルールへ参照が移り、行（取消の状態を含む）はそのまま残る
+    for r in add:
+        call(c, 'POST', '/api/rules', json={'rule': r})
+    for rid, r in update:
+        call(c, 'PUT', f'/api/rules/{rid}', json={'rule': r})
+    for o in remove:
+        call(c, 'DELETE', f'/api/rules/{o["id"]}')
+    print(f'{len(add)} 件追加、{len(update)} 件更新、{len(remove)} 件削除した', file=out)
     return 0
 
 
@@ -248,6 +349,7 @@ def main(argv=None) -> int:
         p.add_argument('--token')
         if name == 'import':
             p.add_argument('--apply', action='store_true')
+            p.add_argument('--redo', action='store_true', help='移行済みのワードルールを今の変換結果に置き換える')
         if name == 'compare':
             p.add_argument('--days', type=int, default=7)
     p = sub.add_parser('compare-files')
@@ -276,7 +378,7 @@ def main(argv=None) -> int:
         rules, notes = convert(radio, now.strftime(TIME_FMT), last)
         for n in notes:
             print('注意:', n)
-        return do_import(c, rules, args.apply)
+        return do_import(c, rules, args.apply, redo=args.redo)
     meta = call(c, 'GET', '/api/meta')
     snow = parse_time(meta['now'])
     cur, errors = current_upcoming(radio, args.last_record_at, snow, args.days)

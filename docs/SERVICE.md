@@ -72,6 +72,12 @@ CLI:
 2. 並行運用中は **storage_dir を現行版と別にする**（同じにすると同名ファイルに局と時刻が付いた別ファイルができる）。
 3. dry-run で取り込み内容を見る: `uv run python -m radiko_service.migrate import radio.yaml --url http://<LXC>:8765`
    追加する: `... import radio.yaml --apply`（同名ルールがあれば中止する）。
+   ワード検索はワードごとに1ルール（名前は `ワード: {ワード}`、条件は「指定局 かつ 番組名か出演者にワードを含む」）になる。
+   移行のやり直し: `... import radio.yaml --redo` で置き換えの内容（消す・追加・更新するルール、消える予約）を見て、
+   `... import radio.yaml --redo --apply` で置き換える。対象は名前が `ワード: ` で始まるルール（以前の版が複数ワードを
+   1つにまとめたものを含む）だけで、決め打ちルールと手で作ったルールは触らない。新しいルールを足してから古いルールを
+   消すので、予約は参照が新しいルールに移るだけで残る（取消も残る）。active_from・有効/無効は、そのワードを含んでいた
+   古いルールから引き継ぐ（放送済みで録音待ちの回も外れない）。
    `--last-record-at last_record_at.yaml` を付けると、決め打ちルールは現行の最終録音より後の放送から予約する（既定は取り込み時刻以降）。
 4. 予約予定を比べる（現行版のロジックで計算した予定とサービスの予定）:
    `uv run python -m radiko_service.migrate compare radio.yaml --url http://<LXC>:8765 --days 7`

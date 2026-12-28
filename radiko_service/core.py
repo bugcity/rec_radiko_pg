@@ -691,6 +691,80 @@ class Service:
         except ValueError as e:
             raise Invalid(str(e)) from e
 
+    def merge_history(self, ids: list[int], keep: int | None = None) -> dict:
+        """録音履歴から選んだ録音を同じ内容として手動で集約する（dedupe.Deduper.merge_manual）。"""
+        try:
+            return self.deduper.merge_manual(ids, keep)
+        except LookupError as e:
+            raise NotFound(str(e)) from e
+        except ValueError as e:
+            raise Invalid(str(e)) from e
+
+    # ================= 再録音 =================
+    # 録音履歴の放送をもう一度録音する。予約（放送ごと）を予約中に戻すだけで、録音・再試行・締め切り・
+    # 履歴・集約は通常の予約と同じ。由来は「この回だけ」と同じく写しで持たせ、予約生成で一致するルールが
+    # あれば参照に戻る。前の録音（ファイル・履歴）はそのまま残す（保存先は上書きしない）。
+
+    def _rerecord_state(self, h: dict, latest: dict, now: datetime) -> dict:
+        deadline = self.settings.deadline(h['start'])
+        out = {'available': False, 'pending': False, 'reason': '', 'deadline': deadline.strftime(TIME_FMT)}
+        newer = latest.get((h['station'], h['start'], h['end']))
+        if newer is not None and newer != h['id']:
+            out['reason'] = f'この放送は後で録音し直した（履歴 #{newer}）'
+            return out
+        parts = h['parts'] or [h]
+        open_ = [r for r in (self.db.reservation_by_key((p['station'], p['start'], p['end'])) for p in parts)
+                 if r is not None and r.state in (RES_SCHEDULED, RES_RECORDING)]
+        if open_:
+            out['pending'] = True
+            out['reason'] = '再録音を予約済み'
+            out['record_at'] = max(self.settings.record_at(r.end).strftime(TIME_FMT) for r in open_)
+            out['next_attempt_at'] = max(r.next_attempt_at for r in open_)
+            return out
+        if deadline <= now:
+            out['reason'] = 'タイムフリーの聴取期限を過ぎた'
+            return out
+        out['available'] = True
+        return out
+
+    def rerecord(self, history_id: int) -> dict:
+        """録音履歴 history_id の放送（連結した枠すべて）を再録音の予約にする。"""
+        with self.lock:
+            h = self.db.history_entry(history_id)
+            if h is None:
+                raise NotFound(f'history {history_id}')
+            st = self._rerecord_state(h, self.db.latest_history_ids(), self.now())
+            if not st['available']:
+                raise Invalid(f'再録音できない: {st["reason"]}')
+            # 写し: 前回と同じ保存先・タグ（記録した値をそのまま使う。% は strftime で解釈されないようにする）
+            t = h.get('tags') or {}
+            lit = lambda v: (v or '').replace('%', '%%')  # noqa: E731
+            template = {k: lit(t.get(k)) for k in ('album', 'title', 'storage_dir') if t.get(k)}
+            if t.get('filename'):
+                template['filename'] = lit(t['filename'].removesuffix('.m4a'))
+            snap = Rule(name=f'再録音: {h["rule_name"] or h["title"]}',
+                        condition={'and': [{'field': 'station', 'op': 'exact', 'value': h['station']},
+                                           {'field': 'title', 'op': 'exact', 'value': h['title']}]},
+                        template=template, series_key=h['title'])
+            self._validate_rule(snap)
+            now = self.now_str()
+            parts = h['parts'] or [{'station': h['station'], 'start': h['start'], 'end': h['end'], 'title': h['title']}]
+            for part in parts:
+                key = (part['station'], part['start'], part['end'])
+                res = self.db.reservation_by_key(key)
+                if res is None:
+                    p = self.program(key)
+                    res = Reservation(station=key[0], start=key[1], end=key[2], title=part.get('title', h['title']),
+                                      pfm=h.get('pfm', ''), img=p.img if p else '')
+                res.state, res.attempts, res.last_error, res.next_attempt_at = RES_SCHEDULED, 0, '', ''
+                res.snapshot = snap.to_dict()
+                self.db.save_reservation(res, now)
+            self.regenerate()
+            first = (parts[0]['station'], parts[0]['start'])
+            job = next((u for u in self.upcoming() if (u['station'], u['start']) == first), None)
+            logger.info(f'再録音を予約: 履歴 #{h["id"]} {h["station"]} {h["start"]} {h["title"]}')
+            return {'history_id': h['id'], 'job': job}
+
     def _history(self, job: dict, status: str, reason: str = '', filepath: str = '') -> dict:
         parts = job['parts']
         rule = job['rule']
@@ -760,7 +834,10 @@ class Service:
     def history(self, **kw) -> list[dict]:
         """録音履歴。rule_name は録音時の名前を記録し、ルールが残っていれば今の名前で表示する。"""
         names = self._rule_names()
-        return [{**h, 'rule_name': self._rule_ref(h['rule_id'], h['rule_name'], names)['name']}
+        latest, now = self.db.latest_history_ids(), self.now()
+        return [{**h, 'rule_name': self._rule_ref(h['rule_id'], h['rule_name'], names)['name'],
+                 'rerecord': self._rerecord_state(h, latest, now),
+                 'mergeable': not self.deduper.mergeable(h)}
                 for h in self.db.history(**kw)]
 
     def purge(self) -> dict:

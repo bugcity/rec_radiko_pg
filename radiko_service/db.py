@@ -106,10 +106,13 @@ CREATE TABLE IF NOT EXISTS history (
     tags TEXT NOT NULL DEFAULT '{}',
     -- 内容による集約の記録（比較の根拠、残した / 集約した、移した先）。core.Service.dedupe
     dedupe TEXT NOT NULL DEFAULT '{}',
+    -- 同じ放送（局・開始・終了）の1つ前の履歴（再録音したときの前回）。add_history が入れる
+    previous_id INTEGER,
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
 CREATE INDEX IF NOT EXISTS history_rule ON history(rule_id);
+CREATE INDEX IF NOT EXISTS history_broadcast ON history(station, start, end);
 CREATE TABLE IF NOT EXISTS health (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -122,6 +125,7 @@ ADDED_COLUMNS = (
     ('reservations', 'bundled', "TEXT NOT NULL DEFAULT '[]'"),
     ('history', 'tags', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'dedupe', "TEXT NOT NULL DEFAULT '{}'"),
+    ('history', 'previous_id', 'INTEGER'),
     *(('programs', f'n_{f}', "TEXT NOT NULL DEFAULT ''") for f in ('title', 'pfm', 'desc', 'station', 'weekday', 'time')),
 )
 
@@ -322,14 +326,17 @@ class Database:
     # ---- history ----
     def add_history(self, h: dict) -> int:
         with self.tx() as c:
+            prev = c.execute('SELECT MAX(id) FROM history WHERE station = ? AND start = ? AND end = ?',
+                             (h['station'], h['start'], h['end'])).fetchone()[0]
             cur = c.execute(
                 'INSERT INTO history (reservation_ids, station, start, end, title, pfm, genre, rule_id, rule_name, status,'
-                ' reason, filepath, attempts, parts, tags, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ' reason, filepath, attempts, parts, tags, previous_id, finished_at)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (json.dumps(h['reservation_ids']), h['station'], h['start'], h['end'], h['title'], h.get('pfm', ''),
                  h.get('genre', ''),
                  h.get('rule_id'), h.get('rule_name', ''), h['status'], h.get('reason', ''), h.get('filepath', ''),
                  h.get('attempts', 0), json.dumps(h.get('parts', []), ensure_ascii=False),
-                 json.dumps(h.get('tags', {}), ensure_ascii=False), h['finished_at']))
+                 json.dumps(h.get('tags', {}), ensure_ascii=False), prev, h['finished_at']))
             return int(cur.lastrowid)
 
     def history(self, limit: int = 100, offset: int = 0, status: str | None = None,
@@ -358,6 +365,11 @@ class Database:
     def history_entry(self, history_id: int) -> dict | None:
         found = self.history_where('WHERE id = ?', (history_id,))
         return found[0] if found else None
+
+    def latest_history_ids(self) -> dict[tuple[str, str, str], int]:
+        """放送（局・開始・終了）ごとの最新の履歴 id。"""
+        return {(r['station'], r['start'], r['end']): r['id']
+                for r in self.q('SELECT station, start, end, MAX(id) AS id FROM history GROUP BY station, start, end')}
 
     def set_history_dedupe(self, history_id: int, dedupe: dict) -> None:
         with self.tx() as c:

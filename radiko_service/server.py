@@ -79,6 +79,7 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     def meta():
         return {'favorites': svc.cfg.favorites, 'now': svc.now_str(),
                 'timefree_days': svc.cfg.recording.timefree_days,
+                'dedupe_action': svc.cfg.dedupe.action,
                 'fields': ['title', 'pfm', 'desc', 'station', 'weekday', 'time'],
                 'ops': ['exact', 'contains', 'prefix', 'regex'],
                 'weekdays': ['月', '火', '水', '木', '金', '土', '日']}
@@ -180,6 +181,22 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     def restore_duplicate(history_id: int):
         """内容による集約を取り消す（移した重複のファイルを元の場所に戻す）。"""
         return svc.restore_duplicate(history_id)
+
+    @app.post('/api/history/merge')
+    def merge_history(body: dict = Body(...)):
+        """選んだ録音（ids）を同じ内容として集約する。keep を残す（省略時は局の順位で決める）。"""
+        ids = body.get('ids')
+        if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+            raise Invalid('ids は履歴 id のリスト')
+        keep = body.get('keep')
+        if keep is not None and not isinstance(keep, int):
+            raise Invalid('keep は履歴 id')
+        return svc.merge_history(ids, keep)
+
+    @app.post('/api/history/{history_id}/rerecord')
+    def rerecord(history_id: int):
+        """録音履歴の放送を再録音する（タイムフリーの聴取期限内のみ）。"""
+        return svc.rerecord(history_id)
 
     @app.get('/api/recommendations')
     def recommendations(limit: int = 30):

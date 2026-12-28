@@ -150,7 +150,7 @@ def test_history_api_returns_tags_and_old_rows_have_none(tmp_path):
     svc.db.add_history({**base, 'tags': {'artist': 'a', 'album': 'b', 'title': 't'}})
     con = sqlite3.connect(svc.cfg.db_path)   # 列を足す前の履歴（tags の既定値）
     con.execute("INSERT INTO history (reservation_ids, station, start, end, title, status, finished_at)"
-                " VALUES ('[]', 'LFR', '1', '2', 'old', 'success', '20260101000000')")
+                " VALUES ('[]', 'LFR', '20251230010000', '20251230030000', 'old', 'success', '20260101000000')")
     con.commit()
     con.close()
     h = TestClient(create_app(svc)).get('/api/history').json()

@@ -14,6 +14,8 @@
 - 集約は直接比べた組だけで行う。残す方が新しい録音でなければ、新しい録音だけを集約する。
 - 履歴（history.dedupe）に、比べた相手と判定根拠（BER、一致ブロック率、ずれ、長さ、しきい値）、
   集約先、元の場所、移した先を残す。
+- 手動の集約（merge_manual）: 録音履歴から選んだ録音を同じ内容として集約する。判定の根拠が「手動で指定」に
+  なるだけで、集約（移す・記録・取り消し・削除）は自動の集約と同じ。残す方は指定がなければ同じ順位で決める。
 """
 from __future__ import annotations
 
@@ -41,6 +43,8 @@ RESTORED = 'restored'      # 集約を取り消した（以後は比べない）
 OUT_OF_SCOPE = (MERGED, DUPLICATE, RESTORED)
 
 KEEP_ORDER = '局の順位（ルールの優先局 → station_priority → 局コード）→ 長い方 → 先の録音'
+KEEP_MANUAL = '手動で指定'
+MANUAL_EVIDENCE = {'method': 'manual', 'same': True, 'reason': '録音履歴から同じ内容として手動で集約'}
 
 
 def duration(path: Path) -> float | None:
@@ -148,7 +152,52 @@ class Deduper:
                     self._merge(h, keeper, next(ev for c, ev in matches if c['id'] == keeper['id']))
             return db.history_entry(history_id)['dedupe']
 
-    def _merge(self, loser: dict, keeper: dict, ev: dict) -> None:
+    def mergeable(self, h: dict) -> str:
+        """集約に使えない理由（使えるなら空）。自動の比べる相手と同じ条件（成功・ファイルがある・集約済みでない）。
+
+        取り消したもの（restored）は自動では比べないが、手動では指定できる。
+        """
+        if h['status'] != 'success':
+            return '成功した録音ではない'
+        if h['dedupe'].get('state') in (MERGED, DUPLICATE):
+            return f'既に集約済み（履歴 #{h["dedupe"].get("into")}）'
+        if not h['filepath'] or not Path(h['filepath']).is_file():
+            return f'ファイルがない: {h["filepath"]}'
+        return ''
+
+    def merge_manual(self, ids: list[int], keep: int | None = None) -> dict:
+        """録音履歴 ids を同じ内容として集約する。keep を残し（省略時は自動と同じ順位で決める）、ほかを重複にする。"""
+        db = self.svc.db
+        ids = list(dict.fromkeys(int(i) for i in ids))
+        if len(ids) < 2:
+            raise ValueError('集約するには録音を2件以上選ぶ')
+        if keep is not None and keep not in ids:
+            raise ValueError(f'残す録音（#{keep}）が選んだ録音に含まれていない')
+        with self.svc.lock:
+            group = []
+            for i in ids:
+                h = db.history_entry(i)
+                if h is None:
+                    raise LookupError(f'history {i}')
+                why = self.mergeable(h)
+                if why:
+                    raise ValueError(f'履歴 #{i} は集約できない: {why}')
+                group.append(h)
+            if keep is None:
+                durations = {h['id']: duration(Path(h['filepath'])) for h in group}
+                same_rule = all(h.get('rule_id') is not None and h['rule_id'] == group[0]['rule_id'] for h in group)
+                preferred = self._preferred(group[0], group[0]) if same_rule else []
+                keeper, order = min(group, key=lambda x: self._keep_key(x, durations, preferred)), KEEP_ORDER
+            else:
+                keeper, order = next(h for h in group if h['id'] == keep), KEEP_MANUAL
+            ev = {**MANUAL_EVIDENCE, 'selected': ids, 'by': 'user'}
+            for h in group:
+                if h['id'] != keeper['id']:
+                    self._merge(h, keeper, ev, order)
+            return {'kept': db.history_entry(keeper['id']),
+                    'merged': [db.history_entry(h['id']) for h in group if h['id'] != keeper['id']]}
+
+    def _merge(self, loser: dict, keeper: dict, ev: dict, keep_order: str = KEEP_ORDER) -> None:
         """loser を keeper に集約する。ファイルは移すだけで消さない。"""
         db = self.svc.db
         loser = db.history_entry(loser['id'])
@@ -166,7 +215,7 @@ class Deduper:
                 'into_filepath': keeper['filepath']}
         db.set_history_dedupe(loser['id'], {
             **loser['dedupe'], 'state': MERGED if moved_to else DUPLICATE, **into,
-            'evidence': ev, 'keep_order': KEEP_ORDER, 'original_path': str(src), 'moved_to': moved_to, 'at': now})
+            'evidence': ev, 'keep_order': keep_order, 'original_path': str(src), 'moved_to': moved_to, 'at': now})
         merged = [m for m in keeper['dedupe'].get('merged', []) if m['id'] != loser['id']]
         merged.append({'id': loser['id'], 'station': loser['station'], 'start': loser['start'], 'title': loser['title']})
         # loser に集約されていたものは keeper に付け替える（内容は loser と同じ = keeper と同じ）

@@ -507,7 +507,8 @@ function tagLine(t, label) {
 function dedupeInfo(x) {
   const d = x.dedupe || {};
   const pct = (v) => (v == null ? '-' : `${Math.round(v * 1000) / 10}%`);
-  const why = (e) => e ? `根拠: 先頭${e.thresholds ? e.thresholds.compare_seconds : '?'}秒の音声指紋 ビット誤り率 ${pct(e.ber)}（しきい値 ${pct(e.thresholds && e.thresholds.max_ber)}）、一致ブロック ${pct(e.match_ratio)}（${e.blocks}ブロック）、ずれ ${e.offset_seconds}秒、長さ ${(e.durations_seconds || []).join(' / ')}秒` : '';
+  const why = (e) => e && e.method === 'manual' ? `根拠: 録音履歴から手動で集約（選んだ録音 ${(e.selected || []).map((i) => '#' + i).join(', ')}）`
+    : e ? `根拠: 先頭${e.thresholds ? e.thresholds.compare_seconds : '?'}秒の音声指紋 ビット誤り率 ${pct(e.ber)}（しきい値 ${pct(e.thresholds && e.thresholds.max_ber)}）、一致ブロック ${pct(e.match_ratio)}（${e.blocks}ブロック）、ずれ ${e.offset_seconds}秒、長さ ${(e.durations_seconds || []).join(' / ')}秒` : '';
   if (d.state === 'merged' || d.state === 'duplicate') {
     const undo = h('button', {}, '集約を取り消す');
     undo.onclick = busy(undo, async () => { await api(`/api/history/${x.id}/restore-duplicate`, { method: 'POST' }); toast('元に戻した'); render(); });
@@ -527,22 +528,76 @@ function dedupeInfo(x) {
   return parts.length ? parts : null;
 }
 
+// 再録音（タイムフリーの聴取期限内）。予約を予約中に戻すだけで、録音は通常の予約と同じに行われる
+function rerecordInfo(x) {
+  const r = x.rerecord || {};
+  if (r.pending) {
+    return h('div', { class: 'row' }, badge('scheduled', '再録音を予約済み'),
+      h('span', { class: 'muted' }, `${(() => { const t = r.next_attempt_at || r.record_at; return META && t <= META.now ? '次の確認で録音' : `録音 ${when(t)} 以降`; })()} / 期限 ${when(r.deadline)}`));
+  }
+  if (!r.available) return r.reason && !r.reason.includes('期限') ? h('div', { class: 'muted' }, r.reason) : null;
+  const b = h('button', {}, '再録音');
+  b.onclick = () => openModal(
+    h('h2', {}, '再録音する'),
+    h('p', {}, `${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
+    h('p', { class: 'muted' }, `タイムフリーの聴取期限（${when(r.deadline)}）までに録音する。失敗したら期限まで通常の予約と同じく再試行する。`),
+    h('p', { class: 'muted' }, x.status === 'success' && x.filepath ? `前の録音（${x.filepath}）は消さずに残す。同じ名前のファイルがあれば別の名前で保存する。` : '保存先は前回と同じ（一致するルールがあればそのルールの設定）。'),
+    h('div', { class: 'row' },
+      (() => { const ok = h('button', { class: 'primary' }, '再録音を予約'); ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/rerecord`, { method: 'POST' }); closeModal(); toast('再録音を予約した'); render(); }); return ok; })(),
+      h('button', { onclick: closeModal }, 'やめる')));
+  return h('div', { class: 'row' }, b, h('span', { class: 'muted' }, `期限 ${when(r.deadline)}`));
+}
+
+// 選んだ録音を同じ内容として集約する（残す1件を選ぶ。ほかは重複として移す）
+function askMerge(items) {
+  const AUTO = 'auto';
+  const radios = [{ v: AUTO, label: '自動で決める（局の順位 → 長い方 → 先の録音）' },
+    ...items.map((x) => ({ v: String(x.id), label: `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}` }))]
+    .map((o, i) => ({ ...o, el: h('input', { type: 'radio', name: 'keep', value: o.v, checked: i === 0 }) }));
+  const ok = h('button', { class: 'primary' }, '集約する');
+  ok.onclick = busy(ok, async () => {
+    const v = radios.find((r) => r.el.checked).v;
+    const r = await api('/api/history/merge', { method: 'POST', body: { ids: items.map((x) => x.id), ...(v === AUTO ? {} : { keep: +v }) } });
+    closeModal(); toast(`#${r.kept.id} を残して ${r.merged.length}件を集約した`); render();
+  });
+  openModal(
+    h('h2', {}, '同じ内容として集約する'),
+    h('p', {}, `選んだ ${items.length}件のうち1件を残し、ほかを重複として扱う。`),
+    h('p', { class: 'muted' }, META && META.dedupe_action === 'report' ? 'ファイルは動かさず、履歴に重複として記録する（action: report）。'
+      : '重複のファイルは削除せず重複置き場へ移す（保存期間を過ぎたら削除）。それまでは「集約を取り消す」で戻せる。'),
+    h('div', {}, '残す録音:'),
+    radios.map((r) => h('label', { class: 'row' }, r.el, r.label)),
+    h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+}
+
 async function viewHistory($view) {
   const q = params();
   const status = q.status || '';
   const list = await api('/api/history?limit=200' + (status ? `&status=${status}` : ''));
+  const picked = new Set();
+  const mergeBtn = h('button', { disabled: true }, '選んだ録音を同じ内容として集約');
+  const count = h('span', { class: 'muted' }, '');
+  const update = () => { mergeBtn.disabled = picked.size < 2; count.textContent = picked.size ? `${picked.size}件を選択` : '集約する録音を2件以上選ぶ'; };
+  mergeBtn.onclick = () => askMerge(list.filter((x) => picked.has(x.id)));
+  update();
   fill($view, h('h2', {}, '録音履歴'),
     h('div', { class: 'row' }, h('select', { onchange: (e) => go('#/history?status=' + e.target.value) },
-      h('option', { value: '', selected: !status }, 'すべて'), h('option', { value: 'success', selected: status === 'success' }, '成功'), h('option', { value: 'failed', selected: status === 'failed' }, '失敗'))),
-    list.length ? list.map((x) => h('div', { class: 'card' },
-      h('div', { class: 'row' }, badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`)),
-      h('div', {}, x.title),
-      h('div', { class: 'muted' }, `ルール: ${x.rule_name} / 完了: ${when(x.finished_at)}`),
-      tagLine(x.tags, x.status === 'success' ? 'タグ' : '設定する予定だったタグ'),
-      x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
-      x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
-      x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null,
-      dedupeInfo(x))) : h('p', { class: 'muted' }, '履歴はない'));
+      h('option', { value: '', selected: !status }, 'すべて'), h('option', { value: 'success', selected: status === 'success' }, '成功'), h('option', { value: 'failed', selected: status === 'failed' }, '失敗')),
+      mergeBtn, count),
+    list.length ? list.map((x) => {
+      const cb = x.mergeable ? h('input', { type: 'checkbox', title: '同じ内容として集約する録音に選ぶ', onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;
+      return h('div', { class: 'card' },
+        h('div', { class: 'row' }, cb, h('span', { class: 'muted' }, `#${x.id}`), badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`),
+          x.previous_id ? h('span', { class: 'badge changed' }, `再録音（前回 #${x.previous_id}）`) : null),
+        h('div', {}, x.title),
+        h('div', { class: 'muted' }, `ルール: ${x.rule_name} / 完了: ${when(x.finished_at)}`),
+        tagLine(x.tags, x.status === 'success' ? 'タグ' : '設定する予定だったタグ'),
+        x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
+        x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
+        x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null,
+        dedupeInfo(x),
+        rerecordInfo(x));
+    }) : h('p', { class: 'muted' }, '履歴はない'));
 }
 
 // ---------- 状態 ----------

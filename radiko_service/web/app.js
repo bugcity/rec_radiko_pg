@@ -147,30 +147,34 @@ async function viewGuide() {
   const q = params();
   const { today, days } = radikoDays();
   const date = q.date || today;
-  const stations = (q.stations ? q.stations.split(',') : META.favorites).filter(Boolean);
+  // 表示する局: 局の指定 > 地域の局すべて > お気に入り
+  const region = q.region || '';
+  const regionStations = STATIONS.filter((s) => s.region_name === region).map((s) => s.id);
+  const stations = (q.stations ? q.stations.split(',') : region ? regionStations : META.favorites).filter(Boolean);
   if (!stations.length && STATIONS.length) stations.push(STATIONS[0].id);
-  const link = (o) => '#/guide?' + new URLSearchParams({ stations: stations.join(','), date, ...o }).toString();
+  // 地域は局を選び直すまで引き継ぐ（地域の中で局を絞れるように）
+  const link = (o) => '#/guide?' + new URLSearchParams({ ...(region ? { region } : {}), stations: stations.join(','), date, ...o }).toString();
 
   const dateSel = h('select', { onchange: (e) => go(link({ date: e.target.value })) },
     days.map((d) => h('option', { value: d, selected: d === date }, md(d + '000000') + (d === today ? ' 今日' : ''))));
   const favChips = h('div', { class: 'chips' }, META.favorites.map((id) =>
     h('span', { class: 'chip' + (stations.includes(id) ? ' on' : ''), onclick: () => {
       const s = stations.includes(id) ? stations.filter((x) => x !== id) : [...stations, id];
-      go(link({ stations: s.join(',') }));
+      go('#/guide?' + new URLSearchParams({ stations: s.join(','), date }).toString());
     } }, stationName(id))));
   const regions = [...new Set(STATIONS.map((s) => s.region_name))];
-  const regionSel = h('select', {}, h('option', { value: '' }, '地域から局を探す'), regions.map((r) => h('option', { value: r }, r)));
-  const stationSel = h('select', { class: 'hidden' });
-  regionSel.onchange = () => {
-    fill(stationSel, h('option', { value: '' }, '局を選ぶ'),
-      STATIONS.filter((s) => s.region_name === regionSel.value).map((s) => h('option', { value: s.id }, `${s.name}（${s.id}）`)));
-    stationSel.classList.toggle('hidden', !regionSel.value);
-  };
-  stationSel.onchange = () => { if (stationSel.value) go(link({ stations: [stationSel.value].join(',') })); };
+  // 地域を選ぶとその地域の局の番組表を出す。局を選ぶとその地域の中で1局に絞る
+  const regionSel = h('select', { onchange: (e) => go(e.target.value
+    ? '#/guide?' + new URLSearchParams({ region: e.target.value, date }).toString()
+    : '#/guide?' + new URLSearchParams({ stations: META.favorites.join(','), date }).toString()) },
+  h('option', { value: '' }, '地域から局を探す'), regions.map((r) => h('option', { value: r, selected: r === region }, r)));
+  const stationSel = region ? h('select', { onchange: (e) => go(e.target.value ? link({ stations: e.target.value }) : '#/guide?' + new URLSearchParams({ region, date }).toString()) },
+    h('option', { value: '' }, `${region}の全局（${regionStations.length}局）`),
+    STATIONS.filter((s) => s.region_name === region).map((s) => h('option', { value: s.id, selected: q.stations === s.id }, `${s.name}（${s.id}）`))) : null;
 
   const cols = h('div', { class: 'guide' }, stations.map((id) => h('div', { class: 'col' }, h('h3', {}, stationName(id)), h('div', { class: 'muted' }, '読み込み中…'))));
   fill($view, h('h2', {}, '番組表'),
-    h('div', { class: 'row' }, dateSel, regionSel, stationSel, h('button', { onclick: () => go(link({ stations: META.favorites.join(',') })) }, 'お気に入りに戻す')),
+    h('div', { class: 'row' }, dateSel, regionSel, stationSel, h('button', { onclick: () => go('#/guide?' + new URLSearchParams({ stations: META.favorites.join(','), date }).toString()) }, 'お気に入りに戻す')),
     h('div', { class: 'row' }, h('span', { class: 'muted' }, 'お気に入り:'), favChips),
     cols);
   await Promise.all(stations.map(async (id, i) => {
@@ -216,6 +220,7 @@ async function viewUpcoming() {
       h('div', {}, u.title),
       h('div', { class: 'muted' }, `ルール: ${u.rule.name} / 録音: ${when(u.record_at)}以降 / 期限: ${when(u.deadline)}`),
       h('div', { class: 'muted' }, '保存先: ', u.output.path),
+      tagLine(u.output, 'タグ'),
       u.parts.length > 1 ? h('ul', { class: 'muted' }, u.parts.map((p) => h('li', {}, `${hm(p.start)}-${hm(p.end)} ${p.title}`))) : null,
       bundledList(u.bundled),
       u.last_error ? h('div', { class: 'muted' }, badge('failed', `${u.attempts}回失敗`), ' ', u.last_error, u.next_attempt_at ? ` / 次回 ${when(u.next_attempt_at)}` : '') : null,
@@ -383,8 +388,8 @@ async function viewRuleEdit(id) {
         h('h3', {}, '条件'), tree,
         h('details', {}, h('summary', { class: 'muted' }, '条件を JSON で編集'), json),
         h('h3', {}, '保存先とタグ'),
-        h('div', { class: 'muted' }, 'strftime 書式と {pfm} {radiko_title} {title_key} {station} {artist} {album} {title} が使える。空欄は既定値。'),
-        h('div', { class: 'grid2' }, tmpl('artist', '{pfm}'), tmpl('album', '{title_key}'), tmpl('title', '{title_key}'), tmpl('filename', '{title_key}_%Y%m%d'), tmpl('storage_dir', '{title_key}')),
+        h('div', { class: 'muted' }, 'artist は放送ごとの出演者で決まる（ルールでは設定しない）。strftime 書式と {pfm} {radiko_title} {title_key} {station} {artist}（その放送の出演者） {album} {title} が使える。空欄は既定値。'),
+        h('div', { class: 'grid2' }, tmpl('album', '{title_key}'), tmpl('title', '{title_key}'), tmpl('filename', '{title_key}_%Y%m%d'), tmpl('storage_dir', '{title_key}')),
         h('h3', {}, '詳細'),
         h('div', { class: 'grid2' },
           inp('連結キー (series_key)', () => rule.series_key, (v) => { rule.series_key = v; }, { placeholder: '空なら番組名から' }),
@@ -435,6 +440,12 @@ async function viewRecommend() {
 }
 
 // ---------- 履歴 ----------
+function tagLine(t, label) {
+  // 設定したタグ（以前の履歴には記録がない）
+  if (!t || !Object.keys(t).length) return null;
+  return h('div', { class: 'muted' }, `${label}: ` + ['artist', 'album', 'title'].map((k) => `${k}: ${t[k] || '（空）'}`).join(' / '));
+}
+
 async function viewHistory() {
   const q = params();
   const status = q.status || '';
@@ -446,6 +457,7 @@ async function viewHistory() {
       h('div', { class: 'row' }, badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`)),
       h('div', {}, x.title),
       h('div', { class: 'muted' }, `ルール: ${x.rule_name} / 完了: ${when(x.finished_at)}`),
+      tagLine(x.tags, x.status === 'success' ? 'タグ' : '設定する予定だったタグ'),
       x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
       x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
       x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null)) : h('p', { class: 'muted' }, '履歴はない'));

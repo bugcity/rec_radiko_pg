@@ -167,7 +167,7 @@ class Service:
         # 束ねた元の放送 → 代わりに録る予約（取消・失敗確定は代わりにならないので除く）
         into = {(b['station'], b['start'], b['end']): r for r in all_res
                 if r.state not in (RES_CANCELLED, RES_FAILED) for b in r.bundled}
-        names = {r.id: r.name for r in self.db.rules()}
+        names = self._rule_names()
         out = []
         for p in progs:
             d = p.to_dict()
@@ -175,7 +175,7 @@ class Service:
             d['recordable'] = self.settings.deadline(p.start) > self.now()
             d['reservation'] = None if r is None else {
                 'id': r.id, 'state': r.state, 'adopted_rule_id': r.adopted_rule_id,
-                'adopted_rule_name': names.get(r.adopted_rule_id) if r.snapshot is None else r.snapshot.get('name'),
+                'adopted_rule_name': self._reservation_rule(r, names)['name'],
                 'rule_ids': r.rule_ids, 'detached': r.snapshot is not None,
                 'bundled': r.bundled}
             b = into.get(p.key) if r is None else None
@@ -183,6 +183,24 @@ class Service:
                 'id': b.id, 'station': b.station, 'start': b.start, 'end': b.end, 'title': b.title, 'state': b.state}
             out.append(d)
         return out
+
+    # ================= ルール名 =================
+    # ルール名はルール（id）の表示名で、録音設定ではない。表示するときは常に id から今の名前を引く。
+    # 写し（snapshot）で録る予約も、写しの元のルール（snapshot の id）が残っていればその今の名前を出す。
+    # 元のルールがない（「この回だけ」や削除したルール）ときは写しに記録した名前を出す。
+
+    def _rule_names(self) -> dict[int, str]:
+        return {r.id: r.name for r in self.db.rules()}
+
+    @staticmethod
+    def _rule_ref(rule_id: int | None, recorded_name: str, names: dict[int, str]) -> dict:
+        return {'id': rule_id, 'name': names.get(rule_id, recorded_name) if rule_id is not None else recorded_name}
+
+    def _reservation_rule(self, r: Reservation, names: dict[int, str]) -> dict:
+        """予約の採用ルール（id と表示名）。写しなら写しの元のルール。"""
+        if r.snapshot is not None:
+            return self._rule_ref(r.snapshot.get('id'), r.snapshot.get('name', ''), names)
+        return self._rule_ref(r.adopted_rule_id, '', names)
 
     # ================= 予約生成 =================
 
@@ -416,7 +434,7 @@ class Service:
                 {'field': 'title', 'op': 'prefix', 'value': base},
                 {'field': 'weekday', 'op': 'exact', 'value': p.field('weekday')},
             ]},
-            template={'artist': p.pfm or base, 'album': base, 'title': '%Y-%m-%d',
+            template={'album': base, 'title': '%Y-%m-%d',
                       'filename': f'{base}_%Y%m%d', 'storage_dir': '{album}/%Y'},
             series_key=base, priority=10, active_from=self.now_str())
         return rule.to_dict()
@@ -526,10 +544,9 @@ class Service:
             self.db.save_reservation(r, self.now_str())
             return self.reservation_dict(r)
 
-    def reservation_dict(self, r: Reservation) -> dict:
+    def reservation_dict(self, r: Reservation, names: dict[int, str] | None = None) -> dict:
         d = r.to_dict()
-        rule = self.db.rule(r.adopted_rule_id) if r.adopted_rule_id is not None else None
-        d['adopted_rule_name'] = rule.name if rule else (r.snapshot or {}).get('name')
+        d['adopted_rule_name'] = self._reservation_rule(r, self._rule_names() if names is None else names)['name']
         d['detached'] = r.snapshot is not None
         d['record_at'] = self.settings.record_at(r.end).strftime(TIME_FMT)
         d['deadline'] = self.settings.deadline(r.start).strftime(TIME_FMT)
@@ -553,6 +570,7 @@ class Service:
     def upcoming(self, days: int | None = None, include_cancelled: bool = False) -> list[dict]:
         states = (RES_SCHEDULED, RES_RECORDING, RES_CANCELLED) if include_cancelled else (RES_SCHEDULED, RES_RECORDING)
         limit = (self.now() + timedelta(days=days)).strftime(TIME_FMT) if days else None
+        names = self._rule_names()
         out = []
         for j in self.jobs(states):
             first = j['parts'][0]
@@ -562,13 +580,13 @@ class Service:
                 **key_dict((first.station, first.start, j['parts'][-1].end)),
                 'title': first.title, 'pfm': first.pfm,
                 'state': first.state,
-                'rule': {'id': j['rule'].id, 'name': j['rule'].name},
+                'rule': self._rule_ref(j['rule'].id, j['rule'].name, names),
                 'detached': first.snapshot is not None,
                 'output': {**j['tags'], 'path': f"{j['tags']['storage_dir']}/{j['tags']['filename']}"},
                 'record_at': j['record_at'].strftime(TIME_FMT),
                 'deadline': j['deadline'].strftime(TIME_FMT),
                 'attempts': first.attempts, 'last_error': first.last_error, 'next_attempt_at': first.next_attempt_at,
-                'parts': [self.reservation_dict(p) for p in j['parts']],
+                'parts': [self.reservation_dict(p, names) for p in j['parts']],
                 # 束ねた元（この録音1件で代わりに録る放送）。枠ごとの bundled をまとめたもの
                 'bundled': [b for p in j['parts'] for b in p.bundled],
             })
@@ -651,6 +669,8 @@ class Service:
             'rule_id': rule.id, 'rule_name': rule.name, 'status': status, 'reason': reason,
             'filepath': filepath, 'attempts': max(p.attempts for p in parts),
             'parts': [{'station': p.station, 'start': p.start, 'end': p.end, 'title': p.title} for p in parts],
+            # 設定したタグと保存先（失敗なら設定する予定だったもの）
+            'tags': {k: job['tags'][k] for k in ('artist', 'album', 'title', 'filename', 'storage_dir')},
             'finished_at': self.now_str(),
         }
 
@@ -705,7 +725,10 @@ class Service:
     # ================= 履歴・健全性 =================
 
     def history(self, **kw) -> list[dict]:
-        return self.db.history(**kw)
+        """録音履歴。rule_name は録音時の名前を記録し、ルールが残っていれば今の名前で表示する。"""
+        names = self._rule_names()
+        return [{**h, 'rule_name': self._rule_ref(h['rule_id'], h['rule_name'], names)['name']}
+                for h in self.db.history(**kw)]
 
     def purge(self) -> dict:
         """保存期間を過ぎた履歴と、番組表の範囲を外れた確定済みの予約を消す。"""

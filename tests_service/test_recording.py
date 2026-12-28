@@ -49,10 +49,10 @@ def env(tmp_path):
     svc.notifier = FakeNotifier()
     svc.fetch_programs()
     svc.add_rule(Rule.from_dict(title_rule('LFR', 'オードリー', template={
-        'artist': 'オードリー', 'album': 'オードリーのANN', 'title': '%Y-%m-%d',
-        'filename': 'オードリーのANN_%Y%m%d', 'storage_dir': '{artist}/%Y'})))
+        'album': 'オードリーのANN', 'title': '%Y-%m-%d',
+        'filename': 'オードリーのANN_%Y%m%d', 'storage_dir': 'オードリー/%Y'})))
     svc.add_rule(Rule.from_dict(title_rule('LFR', 'ナイツ ザ・ラジオショー', series_key='ナイツ', template={
-        'artist': 'ナイツ', 'album': 'ナイツ ザ・ラジオショー', 'title': '%Y-%m-%d',
+        'album': 'ナイツ ザ・ラジオショー', 'title': '%Y-%m-%d',
         'filename': 'ナイツ_%Y%m%d', 'storage_dir': '{album}/%Y'})))
     return svc, clock, tmp_path
 
@@ -76,6 +76,9 @@ def test_record_single_with_tags(env):
     assert {r.state for r in res if r.start == '20260106010000'} == {RES_DONE}
     h = svc.history()
     assert h[0]['status'] == 'success' and h[0]['rule_name'] == 'オードリー'
+    # 設定したタグを履歴に記録する
+    assert h[0]['tags'] == {'artist': 'オードリー', 'album': 'オードリーのANN', 'title': '2026-01-06',
+                            'filename': 'オードリーのANN_20260106.m4a', 'storage_dir': 'オードリー/2026'}
     assert svc.list_rules()[0]['last_recorded_at'] == '20260106030500'
     assert (tmp / 'calls.txt').read_text().strip() == 'https://radiko.jp/#!/ts/LFR/20260106010000'
     assert svc.notifier.sent == []  # 成功通知は既定で送らない
@@ -138,6 +141,7 @@ def test_fail_after_deadline_notifies_and_keeps_reason(env):
     body = dict(svc.notifier.sent)['録音失敗: オードリーのオールナイトニッポン']
     assert '理由: ' in body and 'auth failed' in body
     assert svc.history(status='failed')[0]['reason'] == aud['reason']
+    assert svc.history(status='failed')[0]['tags']['album'] == 'オードリーのANN'   # 設定する予定だったタグ
 
 
 def test_expire_when_service_was_down(env):

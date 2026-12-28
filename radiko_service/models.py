@@ -72,7 +72,8 @@ class Program:
         return d
 
 
-TEMPLATE_FIELDS = ('artist', 'album', 'title', 'filename', 'storage_dir')
+# artist は放送ごとの出演者で決まるのでルールのテンプレート項目ではない
+TEMPLATE_FIELDS = ('album', 'title', 'filename', 'storage_dir')
 
 
 @dataclass
@@ -83,7 +84,7 @@ class Rule:
     """
     name: str
     condition: dict
-    template: dict = field(default_factory=dict)       # artist/album/title/filename/storage_dir
+    template: dict = field(default_factory=dict)       # album/title/filename/storage_dir（artist は出演者）
     series_key: str = ''                               # 連結判定用。空なら番組名から作る
     preferred_stations: list[str] = field(default_factory=list)
     priority: int = 0                                  # 複数ルールが一致したときの採用順（大きいほど優先）

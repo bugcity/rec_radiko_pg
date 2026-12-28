@@ -59,11 +59,33 @@ def test_condition_validate_rejects(bad):
 
 def test_template_title_rule_like_current():
     start = datetime(2026, 1, 6, 1, 0)
-    t = templates.render({'artist': 'オードリー', 'album': 'オードリーのANN', 'title': '%Y-%m-%d',
-                          'filename': 'オードリーのANN_%Y%m%d', 'storage_dir': '{artist}/%Y'},
-                         start, pfm='若林', radiko_title='x', title_key='x', station='LFR')
-    assert t == {'artist': 'オードリー', 'album': 'オードリーのANN', 'title': '2026-01-06',
+    t = templates.render({'album': 'オードリーのANN', 'title': '%Y-%m-%d',
+                          'filename': 'オードリーのANN_%Y%m%d', 'storage_dir': 'オードリー/%Y'},
+                         start, pfm='オードリー、ゲスト', radiko_title='x', title_key='x', station='LFR')
+    assert t == {'artist': 'オードリー、ゲスト', 'album': 'オードリーのANN', 'title': '2026-01-06',
                  'filename': 'オードリーのANN_20260106.m4a', 'storage_dir': 'オードリー/2026'}
+
+
+def test_template_artist_is_the_broadcast_performers():
+    # artist はルールで設定できず、放送ごとの出演者になる。{artist} もその放送の出演者
+    with pytest.raises(ValueError, match='artist'):
+        templates.validate({'artist': 'オードリー'})
+    start = datetime(2026, 1, 6, 1, 0)
+    for pfm in ('オードリー', 'オードリー、ゲストA'):
+        t = templates.render({'title': '{artist} %Y-%m-%d'}, start, pfm=pfm, radiko_title='x', title_key='x',
+                             station='LFR')
+        assert t['artist'] == pfm and t['title'] == f'{pfm} 2026-01-06'
+    # 以前の形式（固定の artist）が残っていても使わない
+    t = templates.render({'artist': '固定'}, start, pfm='出演者', radiko_title='x', title_key='x', station='LFR')
+    assert t['artist'] == '出演者'
+
+
+def test_without_artist_keeps_paths():
+    assert templates.without_artist({'artist': 'オードリー', 'album': 'A', 'storage_dir': '{artist}/%Y',
+                                     'filename': '{artist}_%Y%m%d'}) == {
+        'album': 'A', 'storage_dir': 'オードリー/%Y', 'filename': 'オードリー_%Y%m%d'}
+    assert templates.without_artist({'artist': 'a/b', 'storage_dir': '{artist}/%Y'}) == {'storage_dir': 'a／b/%Y'}
+    assert templates.without_artist({'album': 'A'}) == {'album': 'A'}
 
 
 def test_template_defaults_match_current_word_search():
@@ -77,7 +99,7 @@ def test_template_defaults_match_current_word_search():
 
 def test_template_embedded_values_are_not_strftime_and_slash_is_escaped():
     start = datetime(2026, 1, 6)
-    t = templates.render({'artist': '{pfm}', 'filename': '{title}_%Y', 'title': '{radiko_title}',
+    t = templates.render({'filename': '{title}_%Y', 'title': '{radiko_title}',
                           'storage_dir': '{artist}/%Y'},
                          start, pfm='100%Y/A', radiko_title='a/b', title_key='k', station='LFR')
     assert t['artist'] == '100%Y／A'

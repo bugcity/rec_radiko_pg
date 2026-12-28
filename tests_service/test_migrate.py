@@ -19,7 +19,10 @@ NOW = '20260105120000'
 def test_convert_sample_radio_yaml():
     radio = yaml.safe_load((ROOT / 'radio.sample.yaml').read_text(encoding='utf-8'))
     rules, notes = migrate.convert(radio, NOW)
-    assert notes == []
+    fixed_artist = sum('artist' in cf for cf in radio)
+    assert fixed_artist and notes == [f'artist を固定していた {fixed_artist} 件は artist を移さない'
+                                      '（放送ごとの出演者になる。保存先などの {artist} は固定の値に置き換えた）']
+    assert all('artist' not in r['template'] for r in rules)
     assert len(rules) == len(radio)          # ワード1 + 決め打ち
     for r in rules:
         conditions.validate(r['condition'])
@@ -34,10 +37,12 @@ def test_convert_sample_radio_yaml():
         {'field': 'station', 'op': 'exact', 'value': 'FMT'},
         {'field': 'title', 'op': 'contains', 'value': 'AuDee CONNECT'},
         {'field': 'weekday', 'op': 'exact', 'value': '火'}]}
-    assert audee['template'] == {'artist': '狩野英孝', 'album': 'AuDee CONNECT', 'title': '%Y-%m-%d',
+    assert audee['template'] == {'album': 'AuDee CONNECT', 'title': '%Y-%m-%d',
                                  'filename': 'AuDee_CONNECT_%Y%m%d', 'storage_dir': '{album}/%Y'}
     assert audee['priority'] == 10 and audee['series_key'] == 'AuDee CONNECT' and audee['active_from'] == NOW
     assert 'bundle_overlaps' not in audee               # 決め打ちには付けない
+    samaraji = next(r for r in rules if r['name'] == 'さまぁ～ずのさまラジ')   # storage_dir '{artist}/%Y'
+    assert samaraji['template']['storage_dir'] == 'さまぁ～ず/%Y'           # 固定の値を書き込み、保存先を変えない
     ann0 = next(r for r in rules if r['name'] == '三四郎のオールナイトニッポン0(ZERO)')
     assert len(ann0['condition']['and'][1]['or']) == 3   # radiko_title + aliases
     g = migrate.global_settings(radio)

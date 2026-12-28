@@ -109,6 +109,7 @@
 - 失敗時はタイムフリー聴取可能期間内に間隔を空けて再試行し、期間を過ぎたら失敗として通知、履歴に理由を残す
 
 - 保存先とタグは現行のテンプレート方式（artist/album/title/filename/storage_dir、strftime と埋め込み）を引き継ぐ
+  - 2026-12-28 ユーザー決定: artist はルールで設定しない。ゲストが変わるので放送ごとの出演者から決める。移行で固定された artist は外す
 
 - MCP ツール: search_programs / dry_run_rule / list_rules / add_rule / update_rule / remove_rule / list_upcoming / cancel_reservation / recording_history / recommendations
   - 2026-12-28 ユーザー決定で reserve_once（この回だけ予約）を追加（docs/QUESTIONS.md）

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from .models import Program, Reservation, Rule, BroadcastKey
+from .templates import without_artist
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stations (
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS history (
     filepath TEXT NOT NULL DEFAULT '',
     attempts INTEGER NOT NULL DEFAULT 0,
     parts TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '{}',
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
@@ -105,6 +107,7 @@ CREATE TABLE IF NOT EXISTS health (
 ADDED_COLUMNS = (
     ('rules', 'bundle_overlaps', 'INTEGER NOT NULL DEFAULT 0'),
     ('reservations', 'bundled', "TEXT NOT NULL DEFAULT '[]'"),
+    ('history', 'tags', "TEXT NOT NULL DEFAULT '{}'"),
 )
 
 
@@ -124,6 +127,29 @@ class Database:
                 self._conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {decl}')
         self._lock = threading.RLock()
         self._depth = 0
+        self.drop_fixed_artist()
+
+    def drop_fixed_artist(self) -> int:
+        """以前の形式で固定の artist を持つルールと予約の写しから artist を外す（起動時、冪等）。
+
+        artist は放送ごとの出演者で決まる。ほかの項目の {artist} は外した値に置き換えて保存先を変えない。
+        """
+        n = 0
+        with self.tx() as c:
+            for r in c.execute("SELECT id, template FROM rules").fetchall():
+                t = json.loads(r['template'])
+                if 'artist' in t:
+                    c.execute('UPDATE rules SET template = ? WHERE id = ?',
+                              (json.dumps(without_artist(t), ensure_ascii=False), r['id']))
+                    n += 1
+            for r in c.execute("SELECT id, snapshot FROM reservations WHERE snapshot IS NOT NULL").fetchall():
+                snap = json.loads(r['snapshot'])
+                if 'artist' in (snap.get('template') or {}):
+                    snap['template'] = without_artist(snap['template'])
+                    c.execute('UPDATE reservations SET snapshot = ? WHERE id = ?',
+                              (json.dumps(snap, ensure_ascii=False), r['id']))
+                    n += 1
+        return n
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -279,11 +305,12 @@ class Database:
         with self.tx() as c:
             cur = c.execute(
                 'INSERT INTO history (reservation_ids, station, start, end, title, pfm, genre, rule_id, rule_name, status,'
-                ' reason, filepath, attempts, parts, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ' reason, filepath, attempts, parts, tags, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (json.dumps(h['reservation_ids']), h['station'], h['start'], h['end'], h['title'], h.get('pfm', ''),
                  h.get('genre', ''),
                  h.get('rule_id'), h.get('rule_name', ''), h['status'], h.get('reason', ''), h.get('filepath', ''),
-                 h.get('attempts', 0), json.dumps(h.get('parts', []), ensure_ascii=False), h['finished_at']))
+                 h.get('attempts', 0), json.dumps(h.get('parts', []), ensure_ascii=False),
+                 json.dumps(h.get('tags', {}), ensure_ascii=False), h['finished_at']))
             return int(cur.lastrowid)
 
     def history(self, limit: int = 100, offset: int = 0, status: str | None = None,
@@ -302,6 +329,7 @@ class Database:
             d = dict(r)
             d['reservation_ids'] = json.loads(d['reservation_ids'])
             d['parts'] = json.loads(d['parts'])
+            d['tags'] = json.loads(d['tags'])
             out.append(d)
         return out
 

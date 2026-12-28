@@ -58,8 +58,9 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 
 その他の項目:
 - `name`: 利用者が見て分かる名前。
-- `template`: 保存先とタグ。`artist` `album` `title` `filename` `storage_dir`。strftime 書式（開始時刻）と `{pfm}` `{radiko_title}` `{title_key}` `{station}` `{artist}` `{album}` `{title}` が使える。省略すると番組名ベースの既定値。決まった番組なら次の形を勧める:
-  `{"artist": "出演者名", "album": "番組名", "title": "%Y-%m-%d", "filename": "番組名_%Y%m%d", "storage_dir": "{album}/%Y"}`
+- `template`: 保存先とタグ。`album` `title` `filename` `storage_dir`。strftime 書式（開始時刻）と `{pfm}` `{radiko_title}` `{title_key}` `{station}` `{artist}` `{album}` `{title}` が使える。省略すると番組名ベースの既定値。決まった番組なら次の形を勧める:
+  `{"album": "番組名", "title": "%Y-%m-%d", "filename": "番組名_%Y%m%d", "storage_dir": "{album}/%Y"}`
+  - **artist はルールで設定しない（設定するとエラー）。** ゲストが変わるので、artist は放送ごとの出演者（radiko の出演者欄）で決まる。`{artist}` もその放送の出演者を指すので、保存先（`storage_dir` / `filename`）に使うと回ごとに変わる。保存先を出演者名で分けたいときは名前を直接書く（例: `"storage_dir": "オードリー/%Y"`）。
 - `series_key`: 分割放送（1時台・2時台など）を1ファイルに連結したいとき、枠ごとに番組名が違うなら共通の名前を入れる。
 - `preferred_stations`: 同じ放送回が複数局（ネット局）にあるときに録る局の優先順。条件ではないので検索対象局は絞らない。
 - `bundle_overlaps`: `true` にすると、このルールの一致のうち時間が重なり同じ語（番組名・出演者・説明文の葉の値）に一致した放送を、最長の1件に束ねる（ネット局ごとに番組名の表記や枠の切り方が違う特番などの重複を防ぐ）。時間の重ならない同じ日の別の回は束ねない。広い出演者ルールで重複が多いときに勧める。決まった番組のルールには通常不要。

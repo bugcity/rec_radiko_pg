@@ -128,7 +128,7 @@ def build(client: httpx.Client | None = None) -> MCPServer:
     def reserve_once(station: str, start: str, end: str, template: dict | None = None,
                      name: str | None = None) -> dict:
         """「この回だけ」予約する。ルールは作らない。放送は search_programs の station / start / end で指定する。
-        template（artist/album/title/filename/storage_dir）を省略すると既定の保存先・タグ。
+        template（album/title/filename/storage_dir）を省略すると既定の保存先・タグ。artist は指定できない（放送ごとの出演者）。
         すでにルールで予約されている放送なら、その予約を返す（取り消し済みなら予約に戻す）。
         戻り値は予約と、それを含む録音予定（upcoming。保存先と録音開始時刻）。"""
         res = api('POST', '/api/reservations/once', json={'station': station, 'start': start, 'end': end,

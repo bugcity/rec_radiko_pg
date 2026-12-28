@@ -7,7 +7,8 @@
 
 写し方（PLAN の決定どおり）:
   番組決め打ち  → AND(局, 番組名[radiko_title と radiko_aliases の OR], 曜日)。演算子は title_match_mode。
-                  保存先・タグはそのまま。series_key は連結キーへ。priority 10（現行は決め打ちがワードに優先）。
+                  保存先・タグはそのまま（ただし artist は移さない。放送ごとの出演者で決まる。
+                  ほかの項目の {artist} は固定の値に置き換える）。series_key は連結キーへ。priority 10（現行は決め打ちがワードに優先）。
   ワード検索    → AND(局の OR, ワードごとに 番組名 OR 出演者)。演算子は words_by_mode のキー。priority 0。
   preferred_station_by_word → 条件ではなく局選択。優先局が同じワードごとにルールを分け、preferred_stations に入れる。
                   ワードルールには bundle_overlaps を付ける（現行の「同日・同一ワードで最長1件」の後継。
@@ -29,6 +30,7 @@ import yaml
 
 from .config import DEFAULT_KEY_STRIP_REGEX
 from .models import TIME_FMT, parse_time
+from .templates import without_artist
 from .text import series_key as make_series_key
 
 WEEKDAY = {'月曜日': '月', '火曜日': '火', '水曜日': '水', '木曜日': '木', '金曜日': '金', '土曜日': '土', '日曜日': '日'}
@@ -69,6 +71,7 @@ def convert(radio: list[dict], now: str, last_record_at: dict | None = None) -> 
     # 現行版は正規化した連結キーで記録している。表記の差で引き損ねないよう同じ規則で正規化して引く
     latest = {make_series_key(str(k), settings['key_strip_regex']): str(v) for k, v in (last_record_at or {}).items()}
     rules, notes = [], []
+    dropped_artist = 0
     for i, cf in enumerate(radio):
         if 'words_by_mode' in cf:
             stations = cf.get('stations', [])
@@ -109,12 +112,19 @@ def convert(radio: list[dict], now: str, last_record_at: dict | None = None) -> 
         key = make_series_key(series, settings['key_strip_regex'])
         if key in latest:
             active_from = (parse_time(latest[key]) + timedelta(seconds=1)).strftime(TIME_FMT)
+        if 'artist' in cf:
+            dropped_artist += 1
         rules.append({
             'name': str(cf['radiko_title']),
             'condition': _and(nodes),
-            'template': {k: str(cf[k]) for k in ('artist', 'album', 'title', 'filename', 'storage_dir') if k in cf},
+            # artist は放送ごとの出演者で決まるので移さない（固定の値は保存先などの {artist} にだけ書き込む）
+            'template': without_artist({k: str(cf[k]) for k in ('artist', 'album', 'title', 'filename', 'storage_dir')
+                                        if k in cf}),
             'series_key': series, 'preferred_stations': [], 'priority': 10, 'active_from': active_from,
         })
+    if dropped_artist:
+        notes.append(f'artist を固定していた {dropped_artist} 件は artist を移さない（放送ごとの出演者になる。'
+                     '保存先などの {artist} は固定の値に置き換えた）')
     return rules, notes
 
 

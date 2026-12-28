@@ -266,7 +266,7 @@ function treeEditor(getRoot, setRoot, onChange) {
         h('div', { class: 'row' }, sel,
           h('button', { onclick: () => { kids.push(leaf()); redraw(); } }, '+条件'),
           h('button', { onclick: () => { kids.push({ or: [leaf()] }); redraw(); } }, '+グループ'),
-          h('button', { onclick: () => { replace({ not: node }); redraw(); } }, 'NOT'),
+          h('button', { title: 'このグループに一致する番組を除外する条件に変える', onclick: () => { replace({ not: node }); redraw(); } }, 'NOTにする'),
           replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null),
         kids.map((c, i) => {
           const r = (n) => { if (n === null) kids.splice(i, 1); else kids[i] = n; if (!kids.length) kids.push(leaf()); };
@@ -277,7 +277,8 @@ function treeEditor(getRoot, setRoot, onChange) {
     if (node.not) {
       const r = (n) => { node.not = n === null ? leaf() : n; };
       return h('div', { class: 'tree not' },
-        h('div', { class: 'row' }, h('b', {}, 'NOT（除外）'), h('button', { onclick: () => { replace(node.not); redraw(); } }, 'NOT を外す'),
+        h('div', { class: 'row not-head' }, h('span', { class: 'not-on' }, 'NOT 適用中'), h('span', {}, '以下に一致する番組を除外する'),
+          h('button', { onclick: () => { replace(node.not); redraw(); } }, 'NOT を外す'),
           replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null),
         nodeEl(node.not, r));
     }

@@ -253,21 +253,49 @@ const FIELD_JA = { title: '番組名', pfm: '出演者', desc: '説明文', stat
 const OP_JA = { exact: '完全一致', contains: '部分一致', prefix: '前方一致', regex: '正規表現' };
 
 function treeEditor(getRoot, setRoot, onChange) {
-  // 条件木を編集する。node を直接書き換え、変更のたびに onChange。
+  // 条件木を編集する。条件（葉）・グループ・NOT はそれぞれ枠で囲み、削除ボタンは消える枠の中に置く。
+  // 変更はすべて edit() を通し、変更前の条件木を履歴に積む（元に戻す / やり直す）。
   const wrap = h('div');
+  const tools = h('div', { class: 'row tree-tools' });
+  const body = h('div');
+  wrap.append(tools, body);
   const leaf = () => ({ field: 'title', op: 'contains', value: '' });
+  const undo = [];
+  const redo = [];
+  const snap = () => JSON.stringify(getRoot());
+  function record() { undo.push(snap()); redo.length = 0; }
+  function edit(fn) { record(); fn(); redraw(); }
+  function travel(from, to) {
+    if (!from.length) return;
+    to.push(snap());
+    setRoot(JSON.parse(from.pop()));
+    redraw();
+  }
+  // 文字入力は、入力欄に入ってから出るまでを1回の変更として履歴に積む
+  function typing(el, apply) {
+    let recorded = false;
+    el.addEventListener('focus', () => { recorded = false; });
+    el.addEventListener('input', (e) => {
+      if (!recorded) { record(); recorded = true; drawTools(); }
+      apply(e.target.value);
+      onChange();
+    });
+    return el;
+  }
+  const delBtn = (label, title, replace) => (replace.removable
+    ? h('button', { class: 'danger del', title, onclick: () => edit(() => replace(null)) }, label) : null);
   function nodeEl(node, replace) {
     if (node.and || node.or) {
       const kind = node.and ? 'and' : 'or';
       const kids = node[kind];
-      const sel = h('select', { onchange: (e) => { const k = e.target.value; const c = node[kind]; delete node[kind]; node[k] = c; redraw(); } },
+      const sel = h('select', { onchange: (e) => edit(() => { const k = e.target.value; const c = node[kind]; delete node[kind]; node[k] = c; }) },
         h('option', { value: 'and', selected: kind === 'and' }, 'すべて満たす (AND)'), h('option', { value: 'or', selected: kind === 'or' }, 'どれか満たす (OR)'));
-      return h('div', { class: 'tree ' + kind },
-        h('div', { class: 'row' }, sel,
-          h('button', { onclick: () => { kids.push(leaf()); redraw(); } }, '+条件'),
-          h('button', { onclick: () => { kids.push({ or: [leaf()] }); redraw(); } }, '+グループ'),
-          h('button', { title: 'このグループに一致する番組を除外する条件に変える', onclick: () => { replace({ not: node }); redraw(); } }, 'NOTにする'),
-          replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null),
+      return h('div', { class: 'cond tree ' + kind },
+        h('div', { class: 'row cond-head' }, h('span', { class: 'cond-kind' }, 'グループ'), sel,
+          h('button', { onclick: () => edit(() => kids.push(leaf())) }, '+条件'),
+          h('button', { onclick: () => edit(() => kids.push({ or: [leaf()] })) }, '+グループ'),
+          h('button', { title: 'このグループに一致する番組を除外する条件に変える', onclick: () => edit(() => replace({ not: node })) }, 'NOTにする'),
+          delBtn('× グループを削除', 'この枠のグループ（中の条件ごと）を削除する', replace)),
         kids.map((c, i) => {
           const r = (n) => { if (n === null) kids.splice(i, 1); else kids[i] = n; if (!kids.length) kids.push(leaf()); };
           r.removable = kids.length > 1;
@@ -276,28 +304,35 @@ function treeEditor(getRoot, setRoot, onChange) {
     }
     if (node.not) {
       const r = (n) => { node.not = n === null ? leaf() : n; };
-      return h('div', { class: 'tree not' },
-        h('div', { class: 'row not-head' }, h('span', { class: 'not-on' }, 'NOT 適用中'), h('span', {}, '以下に一致する番組を除外する'),
-          h('button', { onclick: () => { replace(node.not); redraw(); } }, 'NOT を外す'),
-          replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null),
+      return h('div', { class: 'cond tree not' },
+        h('div', { class: 'row cond-head not-head' }, h('span', { class: 'not-on' }, 'NOT 適用中'), h('span', {}, '以下に一致する番組を除外する'),
+          h('button', { onclick: () => edit(() => replace(node.not)) }, 'NOT を外す'),
+          delBtn('× NOT ごと削除', 'この枠の NOT（中の条件ごと）を削除する', replace)),
         nodeEl(node.not, r));
     }
     const val = node.field === 'weekday'
-      ? h('select', { onchange: (e) => { node.value = e.target.value; onChange(); } }, h('option', { value: '' }, '曜日'), META.weekdays.map((w) => h('option', { value: w, selected: node.value === w }, w)))
-      : h('input', { value: node.value, placeholder: node.field === 'station' ? '局コード (例: LFR)' : '値', oninput: (e) => { node.value = e.target.value; onChange(); } });
-    return h('div', { class: 'leaf' },
-      h('select', { onchange: (e) => { node.field = e.target.value; redraw(); } }, META.fields.map((f) => h('option', { value: f, selected: node.field === f }, FIELD_JA[f]))),
-      h('select', { onchange: (e) => { node.op = e.target.value; onChange(); } }, META.ops.map((o) => h('option', { value: o, selected: node.op === o }, OP_JA[o]))),
+      ? h('select', { onchange: (e) => edit(() => { node.value = e.target.value; }) }, h('option', { value: '' }, '曜日'), META.weekdays.map((w) => h('option', { value: w, selected: node.value === w }, w)))
+      : typing(h('input', { value: node.value, placeholder: node.field === 'station' ? '局コード (例: LFR)' : '値' }), (v) => { node.value = v; });
+    return h('div', { class: 'cond leaf' },
+      h('select', { onchange: (e) => edit(() => { node.field = e.target.value; }) }, META.fields.map((f) => h('option', { value: f, selected: node.field === f }, FIELD_JA[f]))),
+      h('select', { onchange: (e) => edit(() => { node.op = e.target.value; }) }, META.ops.map((o) => h('option', { value: o, selected: node.op === o }, OP_JA[o]))),
       val,
-      h('button', { title: 'グループにする', onclick: () => { replace({ and: [node] }); redraw(); } }, '⊕'),
-      replace.removable ? h('button', { class: 'danger', onclick: () => { replace(null); redraw(); } }, '×') : null);
+      h('button', { title: 'この条件をグループにする', onclick: () => edit(() => replace({ and: [node] })) }, '⊕'),
+      delBtn('×', 'この枠の条件を削除する', replace));
+  }
+  function drawTools() {
+    fill(tools,
+      h('button', { class: 'undo', disabled: !undo.length, onclick: () => travel(undo, redo) }, `↶ 元に戻す${undo.length ? ` (${undo.length})` : ''}`),
+      h('button', { class: 'redo', disabled: !redo.length, onclick: () => travel(redo, undo) }, `↷ やり直す${redo.length ? ` (${redo.length})` : ''}`));
   }
   function redraw() {
     const rootReplace = (n) => setRoot(n === null ? leaf() : n);
-    fill(wrap, nodeEl(getRoot(), rootReplace));
+    fill(body, nodeEl(getRoot(), rootReplace));
+    drawTools();
     onChange();
   }
   wrap.redraw = redraw;
+  wrap.edit = edit;
   return wrap;
 }
 
@@ -329,7 +364,9 @@ async function viewRuleEdit(id, $view) {
   };
   const tree = treeEditor(() => rule.condition, (n) => { rule.condition = n; }, changed);
   json.addEventListener('change', () => {
-    try { rule.condition = JSON.parse(json.value); tree.redraw(); } catch (e) { toast('JSON が不正: ' + e.message); }
+    let c;
+    try { c = JSON.parse(json.value); } catch (e) { toast('JSON が不正: ' + e.message); return; }
+    tree.edit(() => { rule.condition = c; });
   });
 
   const inp = (label, get, set, attrs = {}) => h('label', {}, label, h('input', { value: get() ?? '', oninput: (e) => { set(e.target.value); changed(); }, ...attrs }));

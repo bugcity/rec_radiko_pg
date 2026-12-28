@@ -59,3 +59,15 @@ td, th { border-bottom:1px solid var(--line); padding:6px; text-align:left; font
 .loading { display:flex; align-items:center; gap:8px; color:var(--muted); padding:16px 4px; }
 .spinner { width:16px; height:16px; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }
 @keyframes spin { to { transform:rotate(360deg); } }
+/* 条件エディタ: 条件・グループ・NOT をそれぞれ枠で囲み、削除ボタンはその枠の中に置く。
+   削除ボタンにカーソルを当てると、消える枠を赤く示す。 */
+.cond { border:1px solid #cfd8dc; border-radius:6px; background:#fff; padding:4px 8px; margin:6px 0; }
+.cond.tree { border-left-width:4px; background:#fcfcfc; }
+.cond.tree.and { border-color:#90caf9; } .cond.tree.or { border-color:#ffcc80; }
+.cond.tree.not { border-color:var(--ng); background:#fff5f5; border-radius:6px; padding:4px 8px; }
+.cond.tree .cond { margin-left:4px; }
+.cond-head { margin:2px 0 4px; }
+.cond-kind { font-size:12px; color:var(--muted); }
+.cond .del { margin-left:auto; }
+.cond:has(> .del:hover), .cond:has(> .cond-head > .del:hover) { outline:2px solid var(--ng); outline-offset:1px; background:#ffebee; }
+.tree-tools { margin:0 0 4px; }

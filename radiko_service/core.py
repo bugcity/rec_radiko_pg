@@ -204,8 +204,10 @@ class Service:
 
     # ================= 予約生成 =================
 
-    def _plan(self, rules: list[Rule], reservations: list[Reservation]) -> dict[BroadcastKey, planner.Entry]:
-        return planner.plan(self.programs(), rules, reservations, self.now(), self.settings)
+    def _plan(self, rules: list[Rule], reservations: list[Reservation],
+              programs: list[Program] | None = None) -> dict[BroadcastKey, planner.Entry]:
+        return planner.plan(self.programs() if programs is None else programs, rules, reservations,
+                            self.now(), self.settings)
 
     def regenerate(self, rules: list[Rule] | None = None, keep: dict[BroadcastKey, dict] | None = None) -> dict:
         with self.lock:
@@ -301,10 +303,12 @@ class Service:
             after_rules.sort(key=lambda r: r.id)
             existing_list = self.db.reservations()
             existing = {r.key: r for r in existing_list}
-            before = self._plan(current, existing_list)
-            after = self._plan(after_rules, existing_list)
+            # 番組表は1回だけ読み、変更前・変更後・一致一覧で同じものを使う
+            program_list = self.programs()
+            before = self._plan(current, existing_list, program_list)
+            after = self._plan(after_rules, existing_list, program_list)
             imp = planner.impact(before, after, existing)
-            programs = {p.key: p for p in self.programs()}
+            programs = {p.key: p for p in program_list}
             rule_names = {r.id: r.name for r in after_rules} | {r.id: r.name for r in current}
             return {
                 'rule': rule.to_dict() if rule is not None else None,

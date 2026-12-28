@@ -7,14 +7,20 @@ radiko の番組名は '# ラジぐぅ' 'パンサー向井の#ふらっと' '�
 """
 import re
 import unicodedata
+from functools import lru_cache
 
 import jaconv
 
 _SYMBOLS = re.compile(r'[!！?？・･:：\-ー~〜_/／\(\)\[\]【】「」『』<>＜＞☆★♪＊*\.、。,#♯]')
 
 
+@lru_cache(maxsize=1 << 18)
 def normalize(text: str) -> str:
-    """一致判定用の正規化。全角半角・大小文字・空白・一部記号の差を消す。"""
+    """一致判定用の正規化。全角半角・大小文字・空白・一部記号の差を消す。
+
+    同じ文字列には同じ結果を返す純粋関数なので、結果を覚えておく（ルールごと・dry-run ごとに
+    番組表全体の番組名を正規化し直さない）。
+    """
     if not text:
         return ''
     text = unicodedata.normalize('NFKC', text)

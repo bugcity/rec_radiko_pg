@@ -18,7 +18,10 @@ BroadcastKey = tuple[str, str, str]   # (station, start, end)
 
 
 def parse_time(s: str) -> datetime:
-    return datetime.strptime(s, TIME_FMT)
+    """'YYYYMMDDHHMMSS' を datetime にする（strptime と同じ結果。番組数ぶん呼ぶので strptime を使わない）。"""
+    if len(s) != 14 or not (s.isascii() and s.isdigit()):
+        raise ValueError(f'time data {s!r} does not match format {TIME_FMT!r}')
+    return datetime(int(s[0:4]), int(s[4:6]), int(s[6:8]), int(s[8:10]), int(s[10:12]), int(s[12:14]))
 
 
 def strip_html(text: str) -> str:

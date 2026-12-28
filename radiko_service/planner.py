@@ -49,6 +49,13 @@ class Settings:
         """再試行の締め切り（タイムフリー聴取期限 - 余裕）。"""
         return parse_time(start) + timedelta(days=self.timefree_days) - timedelta(minutes=self.deadline_margin_minutes)
 
+    def recordable_after(self, now: datetime) -> str:
+        """締め切り前の放送の開始の下限（これより後に始まる放送は deadline(start) > now）。
+
+        時刻は固定長の文字列なので、比較は文字列のままでよい（放送ごとに時刻を解析しない）。
+        """
+        return (now - timedelta(days=self.timefree_days) + timedelta(minutes=self.deadline_margin_minutes)).strftime(TIME_FMT)
+
     def record_at(self, end: str) -> datetime:
         return parse_time(end) + timedelta(minutes=self.start_delay_minutes)
 
@@ -86,9 +93,10 @@ def rule_hits(rule: Rule, programs: list[Program], now: datetime, s: Settings) -
     """ルールの条件に一致する放送（局選択・束ねの前）。"""
     if not rule.enabled:
         return []
+    after = s.recordable_after(now)
     return [p for p in programs
             if (not rule.active_from or p.start >= rule.active_from)
-            and s.deadline(p.start) > now
+            and p.start > after
             and conditions.evaluate(rule.condition, p.field)]
 
 

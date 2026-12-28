@@ -309,14 +309,22 @@ async function viewRuleEdit(id, $view) {
   else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, bundle_overlaps: false, enabled: true, active_from: stamp(dt(META.now)) };
   delete rule.id; delete rule.created_at; delete rule.updated_at;
 
-  const result = h('div', {}, h('div', { class: 'muted' }, '条件を入れると一致する放送がここに出る'));
+  // dry-run の欄は「最後に変えたルール」の dry-run の状態（実行中 / 結果 / エラー）を出す。
+  // 画面を開いた時点のルールも変更の1つとして同じく dry-run する。結果が届くまでは実行中と出し、
+  // 前の結果は残す（ちらつかせない）。追い越された dry-run の応答は捨てる。
+  const dryState = h('div', {});
+  const result = h('div', {});
   let timer = null;
-  let lastDry = null;
+  let drySeq = 0;
+  let lastDry = null;   // 今のルールの dry-run 結果（実行中・エラーなら null）
   const json = h('textarea', { rows: 8 });
   const changed = () => {
     json.value = JSON.stringify(rule.condition, null, 1);
+    const seq = ++drySeq;
+    lastDry = null;
+    fill(dryState, h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'dry-run 中…'));
     clearTimeout(timer);
-    timer = setTimeout(dryRun, 350);
+    timer = setTimeout(() => dryRun(seq), 350);
   };
   const tree = treeEditor(() => rule.condition, (n) => { rule.condition = n; }, changed);
   json.addEventListener('change', () => {
@@ -329,11 +337,15 @@ async function viewRuleEdit(id, $view) {
   const past = h('input', { type: 'checkbox', checked: !rule.active_from, onchange: (e) => { rule.active_from = e.target.checked ? '' : (isNew ? stamp(dt(META.now)) : rule.active_from || stamp(dt(META.now))); af.value = rule.active_from; changed(); } });
   const af = h('input', { value: rule.active_from || '', placeholder: 'YYYYMMDDHHMMSS', oninput: (e) => { rule.active_from = e.target.value; past.checked = !e.target.value; changed(); } });
 
-  async function dryRun() {
-    try {
-      lastDry = await api('/api/rules/dry-run', { method: 'POST', body: { rule, replace_id: isNew ? null : +id } });
-      renderDry(lastDry);
-    } catch (e) { fill(result, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message)); lastDry = null; }
+  async function dryRun(seq) {
+    let d = null;
+    let err = null;
+    try { d = await api('/api/rules/dry-run', { method: 'POST', body: { rule, replace_id: isNew ? null : +id } }); } catch (e) { err = e; }
+    if (seq !== drySeq) return;   // この後にルールが変わった
+    fill(dryState);
+    if (err) { fill(result, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', err.message)); return; }
+    lastDry = d;
+    renderDry(d);
   }
   function renderDry(d) {
     const st = { adopted: '採用', other_rule_adopted: '他ルールで録音', station_not_selected: '別局で録音', bundled: '束ねた' };
@@ -361,7 +373,7 @@ async function viewRuleEdit(id, $view) {
 
   const save = h('button', { class: 'primary' }, isNew ? '確定して追加' : '確定して変更');
   save.onclick = busy(save, async () => {
-    if (!lastDry) throw new Error('dry-run が通っていない');
+    if (!lastDry) throw new Error(dryState.childNodes.length ? 'dry-run の結果を待っている' : 'dry-run が通っていない');
     if (isNew) {
       await api('/api/rules', { method: 'POST', body: { rule } });
       toast('ルールを追加した'); go('#/rules'); return;
@@ -401,7 +413,7 @@ async function viewRuleEdit(id, $view) {
           h('label', {}, h('span', {}, past, ' 放送済み（タイムフリー期間内）の回も録る')),
           h('label', {}, 'この時刻以降に始まる放送だけ (active_from)', af)),
         h('div', { class: 'row', style: 'margin-top:12px' }, save, del, h('button', { onclick: () => history.back() }, '戻る'))),
-      h('div', {}, h('h3', {}, 'dry-run'), result)));
+      h('div', {}, h('h3', {}, 'dry-run'), dryState, result)));
   tree.redraw();
 }
 

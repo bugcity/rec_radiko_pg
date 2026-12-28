@@ -48,6 +48,7 @@ class Service:
         self.clock = clock or (lambda: datetime.now(tz).replace(tzinfo=None))
         self.settings = planner.Settings(
             key_strip_regex=cfg.key_strip_regex,
+            station_priority=cfg.station_priority,
             timefree_days=cfg.recording.timefree_days,
             deadline_margin_minutes=cfg.recording.deadline_margin_minutes,
             start_delay_minutes=cfg.recording.start_delay_minutes,
@@ -287,6 +288,12 @@ class Service:
                          'adopted_before': {'id': b, 'name': rule_names.get(b)},
                          'adopted_after': {'id': a, 'name': rule_names.get(a)}}
                         for k, b, a in imp.adopted_changed],
+                    # 同じ放送回で採用局だけが変わる予約（消える予約・増える予約には含めない）
+                    'station_changed': [
+                        {**self._entry_brief(after[ka], existing.get(ka), rule_names),
+                         'station_before': kb[0], 'station_after': ka[0],
+                         'before': self._entry_brief(before[kb], existing.get(kb), rule_names)}
+                        for kb, ka in imp.station_changed],
                 },
                 'duplicates': self._duplicates(after),
             }

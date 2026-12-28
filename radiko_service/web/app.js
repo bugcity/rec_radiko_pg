@@ -394,8 +394,10 @@ async function viewRuleEdit(id, $view) {
     const im = d.impact;
     fill(result, 
       h('h3', {}, '影響範囲'),
-      h('div', { class: 'row' }, badge('added', `増える ${im.added.length}`), badge('removed', `消える ${im.removed.length}`), badge('changed', `採用ルールが変わる ${im.adopted_changed.length}`)),
+      h('div', { class: 'row' }, badge('added', `増える ${im.added.length}`), badge('removed', `消える ${im.removed.length}`), badge('changed', `採用ルールが変わる ${im.adopted_changed.length}`), badge('changed', `採用局が変わる ${im.station_changed.length}`)),
       im.removed.length ? h('div', { class: 'card' }, h('b', {}, '消える予約'), im.removed.map((x) => h('div', { class: 'muted' }, `${when(x.start, x.end)} [${x.station}] ${x.title}`))) : null,
+      im.station_changed.length ? h('div', { class: 'card' }, h('b', {}, '同じ放送回で採用局が変わる予約'), im.station_changed.map((x) => h('div', { class: 'muted' },
+        `${when(x.start, x.end)} ${stationName(x.station_before)} → ${stationName(x.station_after)} ${x.title}` + (x.before.title !== x.title ? `（変更前: ${x.before.title}）` : '')))) : null,
       im.adopted_changed.length ? h('div', { class: 'card' }, h('b', {}, '採用ルールが変わる予約'), im.adopted_changed.map((x) => h('div', { class: 'muted' }, `${when(x.start, x.end)} [${x.station}] ${x.title}: ${x.adopted_before.name} → ${x.adopted_after.name}`))) : null,
       d.duplicates.length ? h('div', { class: 'card' }, h('b', {}, '同じ放送回を複数局で録る（ルール間の競合）'), d.duplicates.map((x) => h('div', { class: 'muted' }, `${when(x.start, x.end)} ${x.title}: ` + x.stations.map((s) => `${s.station}(${s.adopted_rule})`).join(', ')))) : null,
       h('h3', {}, `一致する放送 ${d.matches.length}件`),

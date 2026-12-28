@@ -79,7 +79,8 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         戻り値: matches（一致した放送、status: adopted=このルールで録る / other_rule_adopted=他ルールの設定で録る /
         station_not_selected=同じ放送回を別局で録る / bundled=時間の重なる最長の放送に束ねた（bundled_into が束ね先）、
         bundled=この放送に束ねた元、output.path=保存先、concat=連結）、
-        impact（added/removed/adopted_changed）、duplicates（同じ放送回を複数局で録る競合）。"""
+        impact（added/removed/adopted_changed/station_changed。station_changed は同じ放送回で採用局だけが変わる予約で、
+        station_before → station_after。added/removed には含めない）、duplicates（同じ放送回を複数局で録る競合）。"""
         body: dict = {'replace_id': rule_id, 'remove': remove}
         if not remove:
             body['rule'] = rule or {}

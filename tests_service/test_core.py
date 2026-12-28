@@ -136,14 +136,35 @@ def contains(v, field='title'):
     return {'field': field, 'op': 'contains', 'value': v}
 
 
-def test_station_selection_prefers_listed_station_then_code_order():
+def test_station_selection_prefers_listed_station_then_key_station_then_code_order():
     ps = [program(station=s, title='三四郎のANN0') for s in ('OBC', 'LFR', 'HBC')]
     r = rule(1, contains('三四郎'))
-    assert [p.station for p in planner.rule_matches(r, ps, NOW, S)] == ['HBC']
-    r.preferred_stations = ['LFR']
+    # 既定の station_priority は関東のキー局（LFR, TBS, QRR, FMT, FMJ）
+    assert S.station_priority == ['LFR', 'TBS', 'QRR', 'FMT', 'FMJ']
     assert [p.station for p in planner.rule_matches(r, ps, NOW, S)] == ['LFR']
-    r.preferred_stations = ['QRR', 'OBC']  # 先頭の局に放送がなければ次
+    r.preferred_stations = ['QRR', 'OBC']  # 先頭の局に放送がなければ次（ルールの指定が設定より先）
     assert [p.station for p in planner.rule_matches(r, ps, NOW, S)] == ['OBC']
+    # どちらにもない局だけなら局コード順
+    ps2 = [program(station=s, title='三四郎のANN0') for s in ('OBC', 'HBC')]
+    assert [p.station for p in planner.rule_matches(rule(1, contains('三四郎')), ps2, NOW, S)] == ['HBC']
+
+
+def test_station_priority_is_configurable():
+    ps = [program(station=s, title='三四郎のANN0') for s in ('OBC', 'LFR', 'HBC')]
+    r = rule(1, contains('三四郎'))
+    s2 = planner.Settings(key_strip_regex=DEFAULT_KEY_STRIP_REGEX, station_priority=['OBC'])
+    assert [p.station for p in planner.rule_matches(r, ps, NOW, s2)] == ['OBC']
+    s3 = planner.Settings(key_strip_regex=DEFAULT_KEY_STRIP_REGEX, station_priority=[])
+    assert [p.station for p in planner.rule_matches(r, ps, NOW, s3)] == ['HBC']   # 空なら局コード順
+
+
+def test_bundle_tie_on_length_prefers_key_station():
+    """束ね: 優先局の指定がなく長さも同じなら、局コード順ではなく station_priority で代表を決める。"""
+    ps = [program(station='CBC', title='三四郎のANN0 SP'), program(station='TBS', title='三四郎ANN0')]
+    r = rule(1, contains('三四郎'), bundle_overlaps=True)
+    sel = planner.rule_selection(r, ps, NOW, S)
+    assert [x.program.station for x in sel] == ['TBS']
+    assert [(p.station, reason) for p, reason in sel[0].bundled] == [('CBC', 'overlap')]
 
 
 def test_station_selection_keeps_different_time_or_title():
@@ -283,6 +304,26 @@ def test_dry_run_shows_station_selection_and_duplicates(tmp_path):
     assert len(dr['duplicates']) == 1 and {s['station'] for s in dr['duplicates'][0]['stations']} == {'LFR', 'OBC'}
 
 
+def test_dry_run_shows_station_change_of_same_episode(tmp_path):
+    """採用局だけが変わる場合は、消える予約・増える予約ではなく「採用局が変わる」の組にする。"""
+    svc, _ = make_service(tmp_path, stations_basic())
+    svc.fetch_programs()
+    added = svc.add_rule(Rule.from_dict({'name': '三四郎', 'condition': contains('三四郎', 'pfm'),
+                                         'preferred_stations': ['OBC']}))
+    changed = Rule.from_dict({**added, 'preferred_stations': []})   # 既定の station_priority で LFR になる
+    im = svc.dry_run(changed, replace_id=added['id'])['impact']
+    assert im['added'] == [] and im['removed'] == []
+    sc = im['station_changed']
+    assert [(x['station_before'], x['station_after'], x['start']) for x in sc] == [('OBC', 'LFR', '20260106030000')]
+    assert sc[0]['before']['station'] == 'OBC' and sc[0]['before']['reservation_id'] is not None
+    assert sc[0]['station'] == 'LFR' and sc[0]['title'] == '三四郎のオールナイトニッポン0'
+    # 別の放送回が増える・消えるのは従来どおり
+    im = svc.dry_run(Rule.from_dict({**added, 'condition': contains('オードリー', 'pfm')}), replace_id=added['id'])['impact']
+    assert [(x['station'], x['start'][:8]) for x in im['added']] == [('LFR', '20260106')]
+    assert sorted((x['station'], x['start'][:8]) for x in im['removed']) == [('LFR', '20260113'), ('OBC', '20260106')]
+    assert im['station_changed'] == []
+
+
 def test_reserve_once_cancel_restore_and_program_removal(tmp_path):
     data = stations_basic()
     svc, _ = make_service(tmp_path, data)
@@ -348,6 +389,15 @@ def test_sample_config_loads_and_env_overrides(tmp_path):
     assert cfg.radiko_pw == 'pw' and cfg.notify.slack.webhook_url == 'https://hooks.example/x'
     assert cfg.db_path.is_absolute() and cfg.recording.retry_intervals_minutes == [10, 30, 60, 180, 360]
     assert cfg.favorites == ['LFR', 'TBS', 'QRR']
+    assert cfg.station_priority == ['LFR', 'TBS', 'QRR', 'FMT', 'FMJ']
+    own = tmp_path / 'own.yaml'
+    own.write_text('station_priority: [OBC, LFR]\n')
+    assert config.load(own, env={}).station_priority == ['OBC', 'LFR']
+    assert config.load(tmp_path / 'none.yaml', env={}).station_priority == ['LFR', 'TBS', 'QRR', 'FMT', 'FMJ']
+    bad_prio = tmp_path / 'bad_prio.yaml'
+    bad_prio.write_text('station_priority: LFR\n')
+    with pytest.raises(ValueError):
+        config.load(bad_prio, env={})
     bad = tmp_path / 'bad.yaml'
     bad.write_text('fetch: {unknown: 1}\n')
     with pytest.raises(ValueError):

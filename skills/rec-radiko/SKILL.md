@@ -71,7 +71,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 
 1. `list_rules` で対象を確かめる。
 2. `dry_run_rule(rule_id=..., rule={変える項目だけ})`（削除は `remove=true`）。
-3. `impact.removed`（消える予約）があれば一覧を見せ、「残すか」を聞く。残す予約は `keep` に予約 id（`reservation_id`）を渡す。残した予約には変更前のルールが記録され、以後そのルールとは切り離されて録音される。
+3. `impact.removed`（消える予約）があれば一覧を見せ、「残すか」を聞く。残す予約は `keep` に予約 id（`reservation_id`）を渡す。残した予約には変更前のルールが記録され、以後そのルールとは切り離されて録音される。`impact.station_changed`（同じ放送回で採用局だけが変わる予約。`station_before` → `station_after`）は消える予約ではないので、残すかは聞かず「採用局が変わる」と伝える。
 4. 了承を得て `update_rule` / `remove_rule`。返ってきた予約予定を報告する。
 
 ## 予約予定・取消

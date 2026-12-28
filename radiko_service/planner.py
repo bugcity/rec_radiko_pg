@@ -5,11 +5,13 @@
 - ルールの一致: 有効なルールの条件木が番組に一致し、開始が active_from 以降で、
   タイムフリーの締め切り前であること。
 - 局選択: 1つのルールの一致の中に、同じ放送回（表記差を除いた番組名・開始・終了が同じ）が
-  複数局にあれば1局だけ残す。順位は preferred_stations の順、なければ局コード順。
+  複数局にあれば1局だけ残す。順位は、ルールの preferred_stations の順、次に設定の station_priority
+  （既定は関東のキー局 LFR, TBS, QRR, FMT, FMJ）の順、どちらにもなければ局コード順。
   条件ではなく一致の後に行う選択なので、検索対象局は絞らない。
 - 束ね（ルール属性 bundle_overlaps）: 局選択の後、同じルールの一致のうち、時間が重なり、
   一致した語（番組名・出演者・説明文の葉の値）を共有する放送を、最長の1件に束ねる。
-  優先局（preferred_stations）の順、同じなら長い順（同じなら局コード・開始順）に見て、
+  優先局（preferred_stations）の順、同じなら長い順、同じなら局選択と同じ局の順位（station_priority → 局コード）、
+  同じなら開始順に見て、
   先に代表になった放送と重なるものをその代表に束ねる。
   代表だけが重なる相手になるので、束ねた元はすべて代表と時間が重なる。
   現行版の「同日・同一ワードで最長1件」の後継。時間の重ならない同日の別の回は束ねない。
@@ -36,6 +38,7 @@ from datetime import datetime, timedelta
 from typing import Iterable, Protocol
 
 from . import conditions
+from .config import DEFAULT_STATION_PRIORITY
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_OPEN_STATES, RES_SCHEDULED,
                      TIME_FMT, parse_time)
 from .templates import render
@@ -49,6 +52,7 @@ class Settings:
     deadline_margin_minutes: int = 60
     start_delay_minutes: int = 5
     multi_part_max_gap_minutes: int = 10
+    station_priority: list[str] = field(default_factory=lambda: list(DEFAULT_STATION_PRIORITY))
 
     def deadline(self, start: str) -> datetime:
         """再試行の締め切り（タイムフリー聴取期限 - 余裕）。"""
@@ -155,15 +159,22 @@ def overlaps(a: Program, b: Program) -> bool:
 
 def rule_selection(rule: Rule, programs: Iterable[Program], now: datetime, s: Settings) -> list[Selected]:
     """ルールが予約する放送（局選択・束ねの後）と、束ねた元。開始順。programs は候補。"""
-    return select(rule, rule_hits(rule, programs, now, s))
+    return select(rule, rule_hits(rule, programs, now, s), s)
 
 
-def select(rule: Rule, hits: list[Program]) -> list[Selected]:
+def ranker(stations: list[str]):
+    """局の順位（小さいほど優先）。stations の順、ない局は同順位で最後。"""
+    rank = {st: i for i, st in enumerate(dict.fromkeys(stations))}
+    return lambda station: rank.get(station, len(rank))
+
+
+def select(rule: Rule, hits: list[Program], s: Settings) -> list[Selected]:
     """一致した放送から、ルールが予約する放送（局選択・束ねの後）と束ねた元を決める。開始順。"""
-    rank = {st: i for i, st in enumerate(rule.preferred_stations)}
+    episode_rank = ranker(list(rule.preferred_stations) + list(s.station_priority))
+    rank = ranker(rule.preferred_stations)
 
     def station_order(p: Program) -> tuple:
-        return (rank.get(p.station, len(rank)), p.station)
+        return (episode_rank(p.station), p.station)
 
     best: dict[tuple, Selected] = {}
     for p in hits:
@@ -178,8 +189,8 @@ def select(rule: Rule, hits: list[Program]) -> list[Selected]:
     selected = list(best.values())
     if rule.bundle_overlaps:
         words = {id(x): match_words(rule, x.program) for x in selected}
-        selected.sort(key=lambda x: (rank.get(x.program.station, len(rank)), -x.program.duration,
-                                     x.program.station, x.program.start))
+        selected.sort(key=lambda x: (rank(x.program.station), -x.program.duration,
+                                     station_order(x.program), x.program.start))
         heads: list[Selected] = []
         for x in selected:
             head = next((h for h in heads if overlaps(h.program, x.program) and words[id(h)] & words[id(x)]), None)
@@ -227,7 +238,7 @@ class Matcher:
     def selection(self, rule: Rule) -> list[Selected]:
         k = self._key(rule)
         if k not in self._selection:
-            self._selection[k] = select(rule, self.hits(rule))
+            self._selection[k] = select(rule, self.hits(rule), self.settings)
         return self._selection[k]
 
 
@@ -331,21 +342,36 @@ class Impact:
     added: list[BroadcastKey] = field(default_factory=list)
     removed: list[BroadcastKey] = field(default_factory=list)
     adopted_changed: list[tuple[BroadcastKey, int | None, int | None]] = field(default_factory=list)
+    station_changed: list[tuple[BroadcastKey, BroadcastKey]] = field(default_factory=list)   # (変更前, 変更後)
 
 
 def impact(before: dict[BroadcastKey, Entry], after: dict[BroadcastKey, Entry],
            existing: dict[BroadcastKey, Reservation]) -> Impact:
-    """ルール変更の影響。録音中・録音済み・失敗確定・取消済みの予約は変わらないので除く。"""
+    """ルール変更の影響。録音中・録音済み・失敗確定・取消済みの予約は変わらないので除く。
+
+    消える予約と増える予約のうち、同じ放送回（episode_key: 表記差を除いた番組名・開始・終了）のものは
+    「採用局が変わる」（station_changed）の組にする。同じ放送回が複数組あれば局コード順に組にする。
+    """
     def open_(k):
         r = existing.get(k)
         return r is None or r.state == RES_SCHEDULED
     out = Impact()
-    for k in sorted(set(after) - set(before)):
-        if open_(k):
-            out.added.append(k)
-    for k in sorted(set(before) - set(after)):
-        if open_(k):
-            out.removed.append(k)
+    added = [k for k in sorted(set(after) - set(before)) if open_(k)]
+    removed = [k for k in sorted(set(before) - set(after)) if open_(k)]
+    added_by_episode: dict[tuple, list[BroadcastKey]] = {}
+    for k in added:
+        if after[k].program is not None:
+            added_by_episode.setdefault(episode_key(after[k].program), []).append(k)
+    paired: set[BroadcastKey] = set()
+    for k in removed:
+        p = before[k].program
+        cands = added_by_episode.get(episode_key(p)) if p is not None else None
+        if cands:
+            to = cands.pop(0)
+            out.station_changed.append((k, to))
+            paired.update((k, to))
+    out.added = [k for k in added if k not in paired]
+    out.removed = [k for k in removed if k not in paired]
     for k in sorted(set(before) & set(after)):
         if open_(k) and before[k].source != after[k].source:
             out.adopted_changed.append((k, before[k].adopted_rule_id, after[k].adopted_rule_id))

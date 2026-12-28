@@ -13,6 +13,8 @@ from pathlib import Path
 import yaml
 
 DEFAULT_KEY_STRIP_REGEX = [r'第?\d+回$', r'\d+時台$', r'エンディング$']
+# 同じ放送回が複数局にあるときの代表局の順位（ルールの preferred_stations の次に見る）。既定は関東のキー局
+DEFAULT_STATION_PRIORITY = ['LFR', 'TBS', 'QRR', 'FMT', 'FMJ']
 
 
 @dataclass
@@ -82,6 +84,7 @@ class Config:
     scheduler_interval_seconds: int = 60
     favorites: list[str] = field(default_factory=list)
     key_strip_regex: list[str] = field(default_factory=lambda: list(DEFAULT_KEY_STRIP_REGEX))
+    station_priority: list[str] = field(default_factory=lambda: list(DEFAULT_STATION_PRIORITY))
     title_replace: dict[str, str] = field(default_factory=dict)
     fetch: FetchConfig = field(default_factory=FetchConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
@@ -135,6 +138,8 @@ def load(path: Path | None = None, env: dict | None = None) -> Config:
 
 
 def validate(cfg: Config) -> None:
+    if not isinstance(cfg.station_priority, list) or not all(isinstance(x, str) for x in cfg.station_priority):
+        raise ValueError('station_priority は局コードのリスト')
     for pattern in cfg.key_strip_regex:
         re.compile(pattern)
     if cfg.notify.method not in ('none', 'email', 'slack'):

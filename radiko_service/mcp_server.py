@@ -159,7 +159,8 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         evidence / comparisons に判定根拠（ber: 音声指紋のビット誤り率、match_ratio: 一致ブロック率、offset_seconds: ずれ）がある。
         evidence.method が manual なら利用者が録音履歴から手動で集約した。
         rerecord は再録音の可否（available、期限 deadline、予約済みなら pending）。再録音・手動の集約は Web UI の録音履歴で行う。
-        previous_id は同じ放送の前回の履歴（再録音した場合）。"""
+        previous_id は同じ放送の前回の履歴（再録音した場合）。
+        audio は録音ファイルの今の場所（available、path。重複として移した録音は移した先、再生できなければ reason）。再生は Web UI の録音履歴で行う。"""
         params = {'limit': limit} | ({'status': status} if status else {}) | ({'rule_id': rule_id} if rule_id else {})
         return api('GET', '/api/history', params=params)
 

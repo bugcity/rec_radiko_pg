@@ -4,6 +4,35 @@
 
 形式:
 
+## 2026-12-29 実運用の修正依頼（録音履歴から録音を再生する）
+
+- やったこと:
+  - `dedupe.Deduper.current_file`: 履歴の録音ファイルの今の場所を1か所で決める。重複として移したもの（`state: merged`）は移した先、
+    それ以外（残した方・取り消したもの・`action: report`）は保存先。削除済みの重複・失敗した録音・ファイルが見つからないものは
+    場所なしで理由を返す。
+  - `core.Service.audio_file`、`GET /api/history/{id}/audio`: その場所のファイルを返す（Starlette の FileResponse。Range に対応し 206 を返すのでシークできる。
+    `.m4a` は `audio/mp4`、`Content-Disposition: inline`）。履歴がなければ 404、再生できなければ 400（理由つき）。
+  - 履歴（`/api/history`、MCP の `recording_history`）に `audio`（`available` / `path` / `reason`）を足した。
+  - `server.py`: `api_token` を設定しているとき、ブラウザの `<audio>` は Authorization ヘッダーを付けられないので、トークンを `?token=` でも受けるようにした
+    （ヘッダーと同じ照合。非 ASCII の値でも 500 にならないようバイト列で比べる）。
+  - `web/app.js`: 録音履歴の各録音に「再生」ボタン（重複として移したものは「再生（重複置き場のファイル）」）。押すとその場に
+    ブラウザの音声プレーヤー（`<audio controls preload="metadata">`）を出して再生する。一覧で一斉に読み込まないよう、押すまでプレーヤーは作らない。
+    再生できない成功した録音には理由を出す（削除済みの重複は既存の「重複ファイルを削除済み」の表示があるので重ねない）。
+  - `docs/SERVICE.md`、skill、MCP の説明に再生と `audio` を追記。
+- テスト結果:
+  - `uv run --group service pytest -q tests_service` → `168 passed in 26.66s`（追加 3 件 `test_playback.py`: 残した録音は保存先・移した重複は移した先・
+    取り消すと元の場所、削除済み・ファイルがない・失敗は再生できず理由つき・存在しない履歴は NotFound、API で 200 の全体と
+    `Range: bytes=1000-1999` に 206 と正しい `Content-Range`・中身（移した重複も）、削除後は 400、存在しないと 404、
+    トークン設定時はなし/違う/非 ASCII が 401、クエリ・ヘッダーで 200）
+  - `uv run pytest -q test_radiko.py` → `44 passed in 0.22s`
+  - `node --check radiko_service/web/app.js` → OK
+  - 実ブラウザ確認（手動、headless Chromium / Playwright、偽の録音で LFR / SBC を録って SBC を集約した一時サービス、`api_token` 設定あり）:
+    `canPlayType('audio/mp4; codecs="mp4a.40.2"')` は `probably`。録音履歴のボタンは SBC が `['再生（重複置き場のファイル）', '集約を取り消す', '重複ファイルを今すぐ削除', '再録音']`、
+    LFR が `['再生', '再録音']`。両方押すとプレーヤーが 2 つ出て、src は `/api/history/{id}/audio?token=secret`。長さ 75 / 79 秒、`seekable` は全体、
+    `currentTime = 50` に移して `seeked` 後 50。ブラウザのリクエストは `Range: bytes=0-` などに 206（`Content-Range` つき）。音声のエラーなし、JS エラーなし。
+  - 現行版のファイルは変更していない。
+- 残件: なし。
+
 ## 2026-12-29 実運用の修正依頼（重複として移した録音を今すぐ削除する）
 
 - やったこと:

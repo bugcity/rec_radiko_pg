@@ -2,12 +2,14 @@
 
 公開範囲は LAN 内のみ。server.allow_networks に入らない送信元は 403 にする。
 server.api_token を設定すると API に `Authorization: Bearer <token>` が必要になる。
+ヘッダーを付けられないクライアント（ブラウザの音声プレーヤー）のために、`?token=<token>` でも渡せる。
 """
 from __future__ import annotations
 
 import hmac
 import ipaddress
 import logging
+import mimetypes
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,6 +31,13 @@ WEB_DIR = Path(__file__).resolve().parent / 'web'
 
 def _key(station: str, start: str, end: str):
     return (station, start, end)
+
+
+_AUDIO_TYPES = {'.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.aac': 'audio/aac', '.mp3': 'audio/mpeg'}
+
+
+def _audio_type(path: Path) -> str:
+    return _AUDIO_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
 
 
 def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
@@ -57,8 +66,9 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         if not allowed:
             return JSONResponse({'detail': 'LAN 内からのみ利用できる'}, status_code=403)
         if token and request.url.path.startswith('/api/') and request.url.path != '/api/auth':
-            given = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
-            if not hmac.compare_digest(given, token):
+            given = (request.headers.get('authorization', '').removeprefix('Bearer ').strip()
+                     or request.query_params.get('token', ''))
+            if not hmac.compare_digest(given.encode(), token.encode()):
                 return JSONResponse({'detail': 'token が必要'}, status_code=401)
         return await call_next(request)
 
@@ -187,6 +197,12 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     def delete_duplicate(history_id: int):
         """重複として移した録音のファイルを今すぐ削除する（以後は集約を取り消せない）。"""
         return svc.delete_duplicate(history_id)
+
+    @app.get('/api/history/{history_id}/audio')
+    def history_audio(history_id: int):
+        """録音ファイルを返す（重複として移したものは移した先から）。Range に対応するのでシークできる。"""
+        path = svc.audio_file(history_id)
+        return FileResponse(path, media_type=_audio_type(path), filename=path.name, content_disposition_type='inline')
 
     @app.post('/api/history/merge')
     def merge_history(body: dict = Body(...)):

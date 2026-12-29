@@ -562,6 +562,26 @@ function rerecordInfo(x) {
   return h('div', { class: 'row' }, b, h('span', { class: 'muted' }, `期限 ${when(r.deadline)}`));
 }
 
+// 録音の再生。<audio> は Authorization ヘッダーを付けられないので token はクエリで渡す。
+// サーバーは Range に対応するのでシークできる。押すまでプレーヤーを作らない（一覧で一斉に読み込まない）
+function audioInfo(x) {
+  const a = x.audio || {};
+  if (!a.available) return x.status === 'success' && a.reason && !(x.dedupe || {}).deleted_at ? h('div', { class: 'muted' }, '再生できない: ', a.reason) : null;
+  const box = h('div', { class: 'row' });
+  const moved = (x.dedupe || {}).state === 'merged';
+  const b = h('button', {}, moved ? '再生（重複置き場のファイル）' : '再生');
+  b.onclick = () => {
+    const token = localStorage.getItem('api_token');
+    const src = `/api/history/${x.id}/audio` + (token ? '?token=' + encodeURIComponent(token) : '');
+    const player = h('audio', { controls: true, preload: 'metadata', src, class: 'player' });
+    player.onerror = () => toast('再生できない（ファイルが動かされたか、トークンが違う）');
+    fill(box, player);
+    player.play().catch(() => {});
+  };
+  fill(box, b);
+  return box;
+}
+
 // 選んだ録音を同じ内容として集約する（残す1件を選ぶ。ほかは重複として移す）
 function askMerge(items) {
   const AUTO = 'auto';
@@ -609,6 +629,7 @@ async function viewHistory($view) {
         x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
         x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
         x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null,
+        audioInfo(x),
         dedupeInfo(x),
         rerecordInfo(x));
     }) : h('p', { class: 'muted' }, '履歴はない'));

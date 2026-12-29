@@ -273,6 +273,22 @@ class Deduper:
         self.svc.db.set_history_dedupe(h['id'], {**d, 'deleted_at': self.svc.now_str(), 'deleted_by': by})
 
     @staticmethod
+    def current_file(h: dict) -> tuple[str, str]:
+        """録音ファイルの今の場所と、ないときの理由。重複として移したものは移した先、削除したものはない。"""
+        if h['status'] != 'success' or not h.get('filepath'):
+            return '', '録音ファイルがない（録音に失敗した）'
+        d = h['dedupe']
+        if d.get('state') == MERGED and d.get('moved_to'):
+            if d.get('deleted_at'):
+                return '', f'重複ファイルは削除済み（{d["deleted_at"]}）'
+            path = d['moved_to']
+        else:
+            path = h['filepath']
+        if not Path(path).is_file():
+            return '', f'ファイルが見つからない: {path}'
+        return path, ''
+
+    @staticmethod
     def deletable(h: dict) -> str:
         """移した重複のファイルを削除できない理由（できるなら空）。"""
         d = h['dedupe']

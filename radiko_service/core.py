@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -700,6 +701,16 @@ class Service:
         except ValueError as e:
             raise Invalid(str(e)) from e
 
+    def audio_file(self, history_id: int) -> Path:
+        """録音履歴の録音ファイル（重複として移したものは移した先。dedupe.Deduper.current_file）。"""
+        h = self.db.history_entry(history_id)
+        if h is None:
+            raise NotFound(f'history {history_id}')
+        path, why = self.deduper.current_file(h)
+        if not path:
+            raise Invalid(why)
+        return Path(path)
+
     def merge_history(self, ids: list[int], keep: int | None = None) -> dict:
         """録音履歴から選んだ録音を同じ内容として手動で集約する（dedupe.Deduper.merge_manual）。"""
         try:
@@ -846,8 +857,13 @@ class Service:
         latest, now = self.db.latest_history_ids(), self.now()
         return [{**h, 'rule_name': self._rule_ref(h['rule_id'], h['rule_name'], names)['name'],
                  'rerecord': self._rerecord_state(h, latest, now),
-                 'mergeable': not self.deduper.mergeable(h)}
+                 'mergeable': not self.deduper.mergeable(h),
+                 'audio': self._audio_state(h)}
                 for h in self.db.history(**kw)]
+
+    def _audio_state(self, h: dict) -> dict:
+        path, why = self.deduper.current_file(h)
+        return {'available': bool(path), 'path': path, 'reason': why}
 
     def purge(self) -> dict:
         """保存期間を過ぎた履歴と、番組表の範囲を外れた確定済みの予約と、移した重複の保存期間を過ぎたファイルを消す。"""

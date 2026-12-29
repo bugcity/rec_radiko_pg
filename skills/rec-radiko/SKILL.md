@@ -85,6 +85,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 - `recording_history(status="failed")` で失敗と理由（`reason`）を確認する。失敗はタイムフリーの聴取期限まで間隔を空けて再試行され、期限を過ぎて初めて失敗として記録・通知される。
 - 同じ放送回を別の局・別の時間帯で録った録音は、録音後に先頭の音声で比べて同じなら集約される。`recording_history` の `dedupe.state` が `merged` なら重複として `dedupe.into` の録音に集約し、ファイルは `dedupe.moved_to` に移した（削除ではない）。聞かれたら根拠（`dedupe.evidence` の `ber`・`match_ratio`・`offset_seconds`）と残した録音を伝える。取り消し・重複ファイルの今すぐ削除は Web UI の録音履歴から行う。`dedupe.deleted_at` があればファイルは削除済みで、取り消せない。
 - 録音の漏れ（失敗、途中で切れた等）に気づいたら、タイムフリーの聴取期限内なら Web UI の録音履歴の「再録音」で録り直せると伝える（`recording_history` の `rerecord.available` が true のもの。`rerecord.deadline` が期限）。同じ内容の録音が集約されずに残っていれば、録音履歴で選んで「同じ内容として集約」できると伝える。どちらも MCP からは操作しない。
+- 録音を聞きたいと言われたら、Web UI の録音履歴の「再生」で聞けると伝える（`recording_history` の `audio.available` が true のもの。`audio.path` が今のファイルの場所で、重複として移した録音は重複置き場のファイル）。
 - `list_rules` の `last_recorded_at` が古く `upcoming_count` が 0 のルールは止まっている可能性がある（番組名の変更、放送終了など）。気付いたら利用者に伝え、search_programs で現在の番組名を調べて条件の修正を提案する。
 
 ## おすすめ

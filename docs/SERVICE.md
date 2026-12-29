@@ -28,6 +28,7 @@ uv run python -m radiko_service -c service.yaml serve      # スケジューラ 
 Web UI: `http://<LXC のアドレス>:8765/`。LAN 内（`server.allow_networks`）以外からの接続は拒否する。
 外からの経路は利用者が用意する（このサービスは LAN 外への公開を前提にしない）。
 `server.api_token` を設定すると API にトークンが必要になる（UI は初回に入力を求める）。
+トークンは `Authorization: Bearer <token>` で渡す。ヘッダーを付けられないもの（ブラウザの音声プレーヤー）は `?token=<token>` でも渡せる。
 
 認証情報は環境変数で渡せる: `RADIKO_EMAIL` `RADIKO_PW` `SMTP_PASSWORD` `SLACK_WEBHOOK_URL` `API_TOKEN`。
 systemd で常駐させる例は `deploy/rec-radiko-service.service`（認証情報は `EnvironmentFile` に置く）。
@@ -68,6 +69,9 @@ CLI:
 - 既存の録音ファイルは上書きしない（同名なら `_{局}_{開始}` を付ける）。
 - タグの artist は放送ごとの出演者（radiko の出演者欄）。ルールでは設定しない（ゲストが変わるため）。album / title / filename / storage_dir はルールのテンプレートで決める。
 - 録音履歴には設定したタグ（artist / album / title）と保存先を記録する。
+- 再生: 録音履歴の「再生」でブラウザの音声プレーヤーで聞ける（シークできる）。ファイルは `GET /api/history/{id}/audio`（Range 対応）。
+  重複として移した録音は移した先（重複置き場）のファイルを再生する（「再生（重複置き場のファイル）」）。集約を取り消せば元の場所のファイル。
+  再生できないもの（失敗した録音、削除済みの重複、ファイルが見つからない）は理由を出す。履歴の `audio`（`available` / `path` / `reason`）が今のファイルの場所。
 - 内容による集約（`dedupe`）: 同じ放送回が別の局・別の時間帯で放送される（時差ネット）と予約・録音は別々になる。
   録音に成功するたびに、放送開始が `window_days` 以内の別の局の同じ番組（同じルール、または連結キーが同じ番組名）の録音と、
   先頭 `compare_seconds` 秒の音声指紋（`radiko_service/fingerprint.py`。局ごとの開始のずれは ±`max_offset_seconds` 秒探す）で比べる。

@@ -636,6 +636,31 @@
 - 残件:
   - 依頼のタグのうち artist は設定できるようにしていない（決定事項「artist はルールで設定しない。放送ごとの出演者」と食い違うため）。`docs/QUESTIONS.md` に質問を書いた。
 
+## 2026-12-30 追加の機能依頼（Web UI でお気に入り局を編集する）
+
+- やったこと:
+  - これまでお気に入り局は `service.yaml` の `favorites`（サンプル値 `[LFR, TBS, QRR]`）だけで、画面から変えられなかった。
+  - 定義: お気に入り = 番組表の既定表示の局の並び（列の順）。画面で保存した値があればそれ、なければ `service.yaml` の `favorites`（`Service.favorites`）。
+    通知設定と同じく `service.yaml` を初期値として読むだけで書き換えず、保存は DB の `meta` の `setting:favorites`（JSON の局コードのリスト）。再起動後も保持する。
+    空のリストも「保存した値」として扱う（`service.yaml` の値には戻らない。戻すのは「service.yaml の値に戻す」だけ）。
+  - 番組表の既定表示: `/api/meta` の `favorites` と `/api/stations` の `favorite` を `Service.favorites` から出すようにした。Web UI は画面を開くたびに `/api/meta` を読むので、保存した直後から番組表の既定表示・「お気に入りに戻す」・お気に入りのチップに並び順どおり反映する。
+  - API: `GET /api/settings/favorites`（`favorites` / `defaults`（service.yaml の値）/ `saved`）、`PUT /api/settings/favorites`（`{"favorites": [...]}`。局一覧にある局だけ・重複なし・空でもよい。違えば 400 で保存しない）、`DELETE /api/settings/favorites`（service.yaml の値に戻す）。
+  - 既存の値を壊さない: 読むときは `service.yaml` の値をそのまま返す（局一覧にない局コードも消さない）。画面では「局一覧にない局」と表示し、削除できる（保存するときは局一覧にある局だけ受け付ける）。
+  - 編集画面の場所: 既存の「設定」タブ（`#/settings`）の先頭に「お気に入り局」の枠を追加した（通知・「この回だけ録音」の設定と同じ流儀: 枠ごとに「保存」と初期値に戻すボタン、保存した値か service.yaml の値かを表示）。番組表のお気に入りのチップの横に「お気に入りを編集」（`#/settings` へのリンク）を付けた。
+  - 編集 UI: 今のお気に入りを番号付きで並べ、各局に「↑」「↓」「削除」。追加は全局リストのセレクト（地域ごとの optgroup、お気に入りに入っている局は出さない）で選んで「追加」（末尾に足す）。変更は「保存」まで反映しない（変更がなければ保存ボタンは押せない）。
+  - 並び替え UI について: 既存 UI にドラッグ＆ドロップはなく、ボタンとセレクトで編集する流儀なので、↑↓ ボタンで並べ替える形にした（スマホでも押しやすい）。
+  - 地域選択・全局検索は変えていない（地域 → 局の選択、「お気に入りに戻す」、`#/search` はそのまま。お気に入りの参照元だけ `Service.favorites` にした）。
+  - `docs/SERVICE.md` に「お気に入り局」の節を追加、`service.sample.yaml` の `favorites` のコメントに画面での変更が優先されることを書いた。MCP・skill は番組表の既定表示を使わないので変えていない。
+  - テスト追加（`tests_service/test_favorites.py`、8件）: 初期値は service.yaml の値（未保存）、yaml に favorites がなければ空、保存した並び順が `/api/meta`（番組表の既定表示）と `/api/stations` に直後から反映し再起動後も保持・service.yaml は書き換えない、並べ替え・削除、空リストの保存も保持、service.yaml の値に戻す、不正な値（リスト以外・文字列以外・重複・局一覧にない局・favorites なし）は 400 で保存しない、yaml の局一覧にない局もそのまま読む。
+- テスト結果:
+  - `uv run --group service pytest -q tests_service` → `212 passed in 32.07s`（追加 8 件）
+  - `node --check radiko_service/web/app.js` → OK
+  - 現行版: `uv run pytest -q test_radiko.py` → `44 passed in 0.20s`。現行版のファイルはブランチ起点 199bffc から差分なし（`git diff --stat 199bffc -- …` が空）。
+  - 実ブラウザ確認: 未実施。この環境では headless Chromium（Playwright）が共有ライブラリ `libnspr4.so` がなく起動しなかった（システムパッケージは入れていない）。画面の動作は未確認なので、実機で `#/settings` の「お気に入り局」で追加・↑↓・削除・保存し、番組表の既定表示が変わることを確認してほしい。
+- 残件:
+  - 上記の実ブラウザ確認。
+  - 判断に迷って止めた点はない（`docs/QUESTIONS.md` への追記なし）。
+
 ## YYYY-MM-DD 段階N: タイトル
 
 - やったこと:

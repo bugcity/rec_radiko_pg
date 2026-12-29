@@ -87,7 +87,7 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
 
     @app.get('/api/meta')
     def meta():
-        return {'favorites': svc.cfg.favorites, 'now': svc.now_str(),
+        return {'favorites': svc.favorites, 'now': svc.now_str(),
                 'timefree_days': svc.cfg.recording.timefree_days,
                 'dedupe_action': svc.cfg.dedupe.action,
                 'quarantine_days': svc.cfg.dedupe.quarantine_days,
@@ -97,7 +97,7 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
 
     @app.get('/api/stations')
     def stations():
-        fav = set(svc.cfg.favorites)
+        fav = set(svc.favorites)
         return [{**s, 'favorite': s['id'] in fav} for s in svc.db.stations()]
 
     @app.get('/api/guide')
@@ -262,6 +262,23 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     def test_notify(body: dict | None = Body(None)):
         """テスト通知を送る。body に設定を渡すと保存せずにその設定で送る。"""
         return svc.test_notify(body)
+
+    @app.get('/api/settings/favorites')
+    def favorites_settings():
+        """お気に入り局（番組表の既定表示の局、並び順どおり）。defaults は service.yaml の値。"""
+        return svc.favorites_settings()
+
+    @app.put('/api/settings/favorites')
+    def update_favorites(body: dict = Body(...)):
+        """お気に入り局を並び順ごと保存する。再起動後も保持する。body は {"favorites": [局コード, ...]}。"""
+        if 'favorites' not in body:
+            raise Invalid('favorites が必要')
+        return svc.update_favorites(body['favorites'])
+
+    @app.delete('/api/settings/favorites')
+    def reset_favorites():
+        """保存したお気に入り局を消して service.yaml の値に戻す。"""
+        return svc.reset_favorites()
 
     @app.get('/api/settings/once')
     def once_template_settings():

@@ -888,6 +888,40 @@ class Service:
         self._notify(FAILURE, f'録音失敗: {h["title"]}', self._describe(h))
         return h
 
+    # ---- お気に入り局 ----
+    # お気に入り = 番組表の既定表示の局の並び。画面で保存した値があればそれ、なければ service.yaml の favorites
+    # （初期値。読むだけで書き換えない）。保存は通知設定と同じくサービスの DB で、再起動後も保持する。
+    @property
+    def favorites(self) -> list[str]:
+        saved = self.db.setting('favorites')
+        return list(saved) if saved is not None else list(self.cfg.favorites)
+
+    def favorites_settings(self) -> dict:
+        """お気に入り局の設定。defaults は service.yaml の値、saved は画面で保存した値を使っているか。"""
+        return {'favorites': self.favorites, 'defaults': list(self.cfg.favorites),
+                'saved': self.db.setting('favorites') is not None}
+
+    def update_favorites(self, data) -> dict:
+        """お気に入り局を並び順ごと保存する。局一覧にある局コードのリスト（重複なし。空でもよい）。"""
+        if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+            raise Invalid('favorites は局コードのリスト')
+        ids = [x.strip() for x in data]
+        if len(set(ids)) != len(ids):
+            raise Invalid('同じ局が2回ある')
+        known = {s['id'] for s in self.db.stations()}
+        unknown = [x for x in ids if x not in known]
+        if unknown:
+            raise Invalid(f'局一覧にない局: {", ".join(unknown)}')
+        with self.lock:
+            self.db.set_setting('favorites', ids)
+        return self.favorites_settings()
+
+    def reset_favorites(self) -> dict:
+        """保存したお気に入り局を消して service.yaml の値に戻す。"""
+        with self.lock:
+            self.db.set_setting('favorites', None)
+        return self.favorites_settings()
+
     # ---- 通知 ----
     def _notify(self, event: str, subject: str, body: str) -> None:
         if notify_mod.wants(self.cfg.notify, event):

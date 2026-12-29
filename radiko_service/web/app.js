@@ -175,7 +175,7 @@ async function viewGuide($view) {
   const cols = h('div', { class: 'guide' }, stations.map((id) => h('div', { class: 'col' }, h('h3', {}, stationName(id)), h('div', { class: 'muted' }, '読み込み中…'))));
   fill($view, h('h2', {}, '番組表'),
     h('div', { class: 'row' }, dateSel, regionSel, stationSel, h('button', { onclick: () => go('#/guide?' + new URLSearchParams({ stations: META.favorites.join(','), date }).toString()) }, 'お気に入りに戻す')),
-    h('div', { class: 'row' }, h('span', { class: 'muted' }, 'お気に入り:'), favChips),
+    h('div', { class: 'row' }, h('span', { class: 'muted' }, 'お気に入り:'), favChips, h('a', { href: '#/settings' }, 'お気に入りを編集')),
     cols);
   await Promise.all(stations.map(async (id, i) => {
     const progs = await api(`/api/guide?station=${id}&date=${date}`);
@@ -713,7 +713,7 @@ async function viewStatus($view) {
 // ---------- 設定 ----------
 const METHOD_JA = { none: 'なし', email: 'メール', slack: 'Slack' };
 async function viewSettings($view) {
-  const [s, once] = await Promise.all([api('/api/settings/notify'), api('/api/settings/once')]);
+  const [s, once, fav] = await Promise.all([api('/api/settings/notify'), api('/api/settings/once'), api('/api/settings/favorites')]);
   const cur = s.settings;
   const method = h('select', {}, Object.entries(METHOD_JA).map(([k, v]) => h('option', { value: k, selected: cur.method === k }, v)));
   const onSuccess = h('input', { type: 'checkbox', checked: cur.on_success });
@@ -758,7 +758,7 @@ async function viewSettings($view) {
     await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
   });
   const d = s.defaults;
-  fill($view, h('h2', {}, '設定'), onceCard(once),
+  fill($view, h('h2', {}, '設定'), favoritesCard(fav), onceCard(once),
     h('div', { class: 'card' }, h('h3', {}, '通知'),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知方法'), method),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知する'),
@@ -770,6 +770,50 @@ async function viewSettings($view) {
       h('p', { class: 'muted' }, 'テスト送信は入力中の内容で送る（保存はしない）。'),
       s.saved ? h('p', { class: 'muted' }, `service.yaml の値: ${METHOD_JA[d.method] || d.method}、成功時 ${d.on_success ? 'オン' : 'オフ'}、失敗時 ${d.on_failure ? 'オン' : 'オフ'}` +
         (d.email.receiver ? `、宛先 ${d.email.receiver}` : '')) : null));
+}
+
+// お気に入り局（番組表の既定表示の局）。全局リストから追加・削除し、↑↓で並べ替えて保存する（並び順が番組表の列の順）
+function favoritesCard(fav) {
+  let list = [...fav.favorites];
+  const known = new Set(STATIONS.map((s) => s.id));
+  const items = h('div', {});
+  const picker = h('select', {});
+  const add = h('button', {}, '追加');
+  const save = h('button', { class: 'primary' }, '保存');
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const draw = () => {
+    fill(items, list.length ? list.map((id, i) => h('div', { class: 'row fav' },
+      h('span', { class: 'muted' }, `${i + 1}.`), h('span', {}, `${stationName(id)}（${id}）`),
+      known.has(id) ? null : badge('warn', '局一覧にない局'),
+      h('button', { title: '上へ', disabled: i === 0, onclick: () => { [list[i - 1], list[i]] = [list[i], list[i - 1]]; draw(); } }, '↑'),
+      h('button', { title: '下へ', disabled: i === list.length - 1, onclick: () => { [list[i], list[i + 1]] = [list[i + 1], list[i]]; draw(); } }, '↓'),
+      h('button', { class: 'danger', onclick: () => { list = list.filter((x) => x !== id); draw(); } }, '削除')))
+      : h('div', { class: 'muted' }, 'お気に入りなし（番組表は局一覧の最初の局を表示する）'));
+    // 全局リスト（地域ごと）。お気に入りに入っている局は出さない
+    const regions = [...new Set(STATIONS.map((s) => s.region_name))];
+    fill(picker, h('option', { value: '' }, '追加する局を選ぶ（全局）'),
+      regions.map((r) => h('optgroup', { label: r }, STATIONS.filter((s) => s.region_name === r && !list.includes(s.id))
+        .map((s) => h('option', { value: s.id }, `${s.name}（${s.id}）`)))));
+    add.disabled = true;
+    save.disabled = same(list, fav.favorites);
+  };
+  picker.onchange = () => { add.disabled = !picker.value; };
+  add.onclick = () => { if (picker.value && !list.includes(picker.value)) { list.push(picker.value); draw(); } };
+  save.onclick = busy(save, async () => { await api('/api/settings/favorites', { method: 'PUT', body: { favorites: list } }); toast('保存した'); render(); });
+  const reset = h('button', { class: 'danger' }, 'service.yaml の値に戻す');
+  reset.disabled = !fav.saved;
+  reset.onclick = busy(reset, async () => {
+    if (!confirm(`お気に入り局を service.yaml の値（${fav.defaults.join(', ') || 'なし'}）に戻す`)) return;
+    await api('/api/settings/favorites', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
+  });
+  draw();
+  return h('div', { class: 'card', id: 'favorites' }, h('h3', {}, 'お気に入り局'),
+    h('p', { class: 'muted' }, '番組表で最初に表示する局。並び順が番組表の列の順になる。'),
+    items,
+    h('div', { class: 'row' }, picker, add),
+    h('div', { class: 'row' }, save, reset),
+    h('p', { class: 'muted' }, (fav.saved ? 'サービスに保存した値を使っている（再起動後も保持する）。' : 'service.yaml の値（favorites）を使っている。') +
+      `service.yaml の値: ${fav.defaults.join(', ') || 'なし'}`));
 }
 
 // 「この回だけ録音」の保存先とタグ。空の項目は既定値（placeholder）。artist は放送ごとの出演者で決まる

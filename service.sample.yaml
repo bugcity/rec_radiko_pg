@@ -12,7 +12,7 @@ radiko_pw:
 timezone: Asia/Tokyo
 scheduler_interval_seconds: 60
 
-# Web UI の番組表で既定表示する局
+# Web UI の番組表で既定表示する局（初期値。Web UI の「設定」→「お気に入り局」で変えて保存するとそちらが優先される）
 favorites: [LFR, TBS, QRR]
 
 # 同じ放送回（表記差を除いた番組名・開始・終了が同じ）が複数局にあるときに録る局の順位。

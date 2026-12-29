@@ -584,10 +584,34 @@ function audioInfo(x) {
 }
 
 // 選んだ録音を同じ内容として集約する（残す1件を選ぶ。ほかは重複として移す）
+// 集約済みの録音は、集約した先（残した録音）のまとまりとして扱う（サーバーの dedupe.Deduper.group_head と同じ）
 function askMerge(items) {
   const AUTO = 'auto';
+  const groups = new Map();
+  for (const x of items) {
+    const d = x.dedupe || {};
+    const into = d.state === 'merged' || d.state === 'duplicate' ? d.into : null;
+    const id = into ?? x.id;
+    if (!groups.has(id)) groups.set(id, { id, head: null, members: [] });
+    const g = groups.get(id);
+    if (into == null) g.head = x; else g.members.push(x);
+    if (into != null && !g.head) g.into = { station: d.into_station, start: d.into_start };
+  }
+  const label = (g) => {
+    const head = g.head ? `#${g.id} ${when(g.head.start, g.head.end)} ${stationName(g.head.station)} ${g.head.title}`
+      : `#${g.id} ${when(g.into.start)} ${stationName(g.into.station)}`;
+    return g.members.length ? `${head}（集約済みの ${g.members.map((m) => '#' + m.id).join(', ')} を含むまとまり）` : head;
+  };
+  const list = [...groups.values()];
+  if (list.length < 2) {
+    openModal(h('h2', {}, '同じ内容として集約する'),
+      h('p', {}, `選んだ録音はすべて既に #${list[0].id} にまとまっている。ほかの録音も選ぶ。`),
+      h('div', { class: 'row' }, h('button', { onclick: closeModal }, '閉じる')));
+    return;
+  }
+  // 残す録音には各まとまりの代表を選ぶ（集約済みの録音を選んでも、その代表を残すのと同じ）
   const radios = [{ v: AUTO, label: '自動で決める（局の順位 → 長い方 → 先の録音）' },
-    ...items.map((x) => ({ v: String(x.id), label: `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}` }))]
+    ...list.map((g) => ({ v: String(g.head ? g.id : g.members[0].id), label: label(g) }))]
     .map((o, i) => ({ ...o, el: h('input', { type: 'radio', name: 'keep', value: o.v, checked: i === 0 }) }));
   const ok = h('button', { class: 'primary' }, '集約する');
   ok.onclick = busy(ok, async () => {
@@ -597,7 +621,8 @@ function askMerge(items) {
   });
   openModal(
     h('h2', {}, '同じ内容として集約する'),
-    h('p', {}, `選んだ ${items.length}件のうち1件を残し、ほかを重複として扱う。`),
+    h('p', {}, `選んだ ${items.length}件（${list.length}つのまとまり）のうち1つを残し、ほかを重複として扱う。`),
+    list.some((g) => g.members.length) ? h('p', { class: 'muted' }, '集約済みの録音は、集約した先のまとまりごと集約する（まとまりの中の録音もすべて残した方へ付け替える）。') : null,
     h('p', { class: 'muted' }, META && META.dedupe_action === 'report' ? 'ファイルは動かさず、履歴に重複として記録する（action: report）。'
       : '重複のファイルは削除せず重複置き場へ移す（保存期間を過ぎたら削除）。それまでは「集約を取り消す」で戻せる。'),
     h('div', {}, '残す録音:'),
@@ -627,7 +652,7 @@ async function viewHistory($view) {
         HISTORY_LIMITS.map((n) => h('option', { value: n, selected: n === limit }, `直近${n}件`))),
       mergeBtn, count),
     list.length ? list.map((x) => {
-      const cb = x.mergeable ? h('input', { type: 'checkbox', title: '同じ内容として集約する録音に選ぶ', onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;
+      const cb = x.mergeable ? h('input', { type: 'checkbox', title: (x.dedupe || {}).into != null && ['merged', 'duplicate'].includes(x.dedupe.state) ? `同じ内容として集約する録音に選ぶ（集約先の #${x.dedupe.into} のまとまりとして集約する）` : '同じ内容として集約する録音に選ぶ', onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;
       return h('div', { class: 'card' },
         h('div', { class: 'row' }, cb, h('span', { class: 'muted' }, `#${x.id}`), badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`),
           x.previous_id ? h('span', { class: 'badge changed' }, `再録音（前回 #${x.previous_id}）`) : null),

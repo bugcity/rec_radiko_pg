@@ -154,21 +154,38 @@ class Deduper:
                     self._merge(h, keeper, next(ev for c, ev in matches if c['id'] == keeper['id']))
             return db.history_entry(history_id)['dedupe']
 
-    def mergeable(self, h: dict) -> str:
-        """集約に使えない理由（使えるなら空）。自動の比べる相手と同じ条件（成功・ファイルがある・集約済みでない）。
+    def group_head(self, h: dict) -> dict | None:
+        """h が属する集約のまとまりの代表（残した録音）。集約済み（merged / duplicate）なら集約先、そうでなければ h 自身。
 
+        集約先は付け替え（via）で常にまとまりの残した録音を指す。集約先の履歴が消えていれば None。
+        """
+        if h['dedupe'].get('state') in (MERGED, DUPLICATE):
+            return self.svc.db.history_entry(h['dedupe']['into'])
+        return h
+
+    def mergeable(self, h: dict) -> str:
+        """集約に選べない理由（選べるなら空）。選んだ録音はそのまとまりの代表（group_head）として集約する。
+
+        代表は自動の比べる相手と同じ条件（成功・ファイルがある）を満たすこと。集約済みの録音を選ぶと、
+        それを集約した先のまとまりごと集約する（重複ファイルを削除済みでも、代表のファイルがあれば選べる）。
         取り消したもの（restored）は自動では比べないが、手動では指定できる。
         """
-        if h['status'] != 'success':
-            return '成功した録音ではない'
-        if h['dedupe'].get('state') in (MERGED, DUPLICATE):
-            return f'既に集約済み（履歴 #{h["dedupe"].get("into")}）'
-        if not h['filepath'] or not Path(h['filepath']).is_file():
-            return f'ファイルがない: {h["filepath"]}'
+        head = self.group_head(h)
+        if head is None:
+            return f'集約先の履歴 #{h["dedupe"].get("into")} がない'
+        via = '' if head['id'] == h['id'] else f'集約先の #{head["id"]} の'
+        if head['status'] != 'success':
+            return f'{via}成功した録音ではない'
+        if not head['filepath'] or not Path(head['filepath']).is_file():
+            return f'{via}ファイルがない: {head["filepath"]}'
         return ''
 
     def merge_manual(self, ids: list[int], keep: int | None = None) -> dict:
-        """録音履歴 ids を同じ内容として集約する。keep を残し（省略時は自動と同じ順位で決める）、ほかを重複にする。"""
+        """録音履歴 ids を同じ内容として集約する。keep を残し（省略時は自動と同じ順位で決める）、ほかを重複にする。
+
+        集約済みの録音はそのまとまりの代表（group_head）に置き換えて扱う（まとまりごと集約する）。
+        keep に集約済みの録音を指定したときも、その代表を残す。
+        """
         db = self.svc.db
         ids = list(dict.fromkeys(int(i) for i in ids))
         if len(ids) < 2:
@@ -176,7 +193,7 @@ class Deduper:
         if keep is not None and keep not in ids:
             raise ValueError(f'残す録音（#{keep}）が選んだ録音に含まれていない')
         with self.svc.lock:
-            group = []
+            heads = {}
             for i in ids:
                 h = db.history_entry(i)
                 if h is None:
@@ -184,14 +201,17 @@ class Deduper:
                 why = self.mergeable(h)
                 if why:
                     raise ValueError(f'履歴 #{i} は集約できない: {why}')
-                group.append(h)
+                heads[i] = self.group_head(h)
+            group = list({h['id']: h for h in heads.values()}.values())
+            if len(group) < 2:
+                raise ValueError(f'選んだ録音はすべて既に集約済み（履歴 #{group[0]["id"]} にまとまっている）')
             if keep is None:
                 durations = {h['id']: duration(Path(h['filepath'])) for h in group}
                 same_rule = all(h.get('rule_id') is not None and h['rule_id'] == group[0]['rule_id'] for h in group)
                 preferred = self._preferred(group[0], group[0]) if same_rule else []
                 keeper, order = min(group, key=lambda x: self._keep_key(x, durations, preferred)), KEEP_ORDER
             else:
-                keeper, order = next(h for h in group if h['id'] == keep), KEEP_MANUAL
+                keeper, order = heads[keep], KEEP_MANUAL
             ev = {**MANUAL_EVIDENCE, 'selected': ids, 'by': 'user'}
             for h in group:
                 if h['id'] != keeper['id']:

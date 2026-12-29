@@ -30,7 +30,8 @@ def test_manual_merge_keeps_by_station_order(tmp_path, audio):
     assert d['evidence']['method'] == 'manual' and d['evidence']['selected'] == [h['SBC']['id'], h['LFR']['id']]
     assert not Path(h['SBC']['filepath']).exists() and Path(d['moved_to']).is_file()
     assert by_station(svc)['LFR']['dedupe']['state'] == 'kept'
-    assert not by_station(svc)['SBC']['mergeable']
+    # 集約済みでも、集約先のまとまりとしてさらに集約に選べる
+    assert by_station(svc)['SBC']['mergeable']
     # 取り消しも自動の集約と同じ
     svc.restore_duplicate(h['SBC']['id'])
     assert Path(h['SBC']['filepath']).is_file() and 'state' not in by_station(svc)['LFR']['dedupe']
@@ -73,12 +74,71 @@ def test_manual_merge_invalid(tmp_path, audio):
     with pytest.raises(Invalid, match='含まれていない'):
         svc.merge_history([a, b], keep=999)
     svc.merge_history([a, b])
+    # 同じまとまりの録音だけを選んでも集約するものがない
     with pytest.raises(Invalid, match='既に集約済み'):
         svc.merge_history([a, b])
+    # 集約先のファイルがなければ、集約済みの録音も選べない
     Path(h['LFR']['filepath']).unlink()
+    assert '集約先の #' in svc.deduper.mergeable(svc.db.history_entry(b))
+    assert not by_station(svc)['SBC']['mergeable']
     svc.restore_duplicate(b)
     with pytest.raises(Invalid, match='ファイルがない'):
         svc.merge_history([a, b])
+
+
+def third(svc, audio, tmp_path, key='a'):
+    """別の日に録った同じ番組の録音（3件目）を履歴に足す。"""
+    f = tmp_path / f'third_{key}.m4a'
+    f.write_bytes(audio[key].read_bytes())
+    return svc.db.add_history({'reservation_ids': [], 'station': 'QRR', 'start': '20260107010000',
+                               'end': '20260107013000', 'title': TITLE, 'status': 'success',
+                               'filepath': str(f), 'finished_at': '20260107013600'})
+
+
+def test_manual_merge_merged_record_merges_its_group(tmp_path, audio):
+    # SBC を LFR に集約した後、集約済みの SBC と 3件目を選ぶ = LFR のまとまりと 3件目を集約する
+    svc, _, h = recorded(tmp_path, audio)
+    lfr, sbc = h['LFR']['id'], h['SBC']['id']
+    svc.merge_history([lfr, sbc])
+    q = third(svc, audio, tmp_path)
+    out = svc.merge_history([sbc, q], keep=q)
+    assert out['kept']['id'] == q and [m['id'] for m in out['merged']] == [lfr]
+    e = {x['id']: x['dedupe'] for x in svc.history()}
+    assert e[lfr]['state'] == 'merged' and e[lfr]['into'] == q
+    # SBC は付け替えられ、集約先は 3件目（まとまりの代表）
+    assert e[sbc]['state'] == 'merged' and e[sbc]['into'] == q and e[sbc]['via'] == lfr
+    assert e[q]['state'] == 'kept' and sorted(m['id'] for m in e[q]['merged']) == sorted([lfr, sbc])
+    assert e[lfr]['evidence']['selected'] == [sbc, q]
+    # 移したファイルはどれも再生できる
+    for i in (lfr, sbc):
+        a = next(x for x in svc.history() if x['id'] == i)['audio']
+        assert a['available'] and a['path'] == e[i]['moved_to']
+
+
+def test_manual_merge_keep_merged_record_keeps_its_group_head(tmp_path, audio):
+    # 残す録音に集約済みの録音を指定すると、そのまとまりの代表（集約先）を残す
+    svc, _, h = recorded(tmp_path, audio)
+    lfr, sbc = h['LFR']['id'], h['SBC']['id']
+    svc.merge_history([lfr, sbc])
+    q = third(svc, audio, tmp_path)
+    out = svc.merge_history([q, sbc], keep=sbc)
+    assert out['kept']['id'] == lfr and [m['id'] for m in out['merged']] == [q]
+    e = {x['id']: x['dedupe'] for x in svc.history()}
+    assert e[q]['into'] == lfr and e[sbc]['into'] == lfr
+    assert sorted(m['id'] for m in e[lfr]['merged']) == sorted([sbc, q])
+
+
+def test_manual_merge_merged_record_after_its_file_deleted(tmp_path, audio):
+    # 重複ファイルを削除済みでも、まとまり（集約先）は残っているので選べる。再生はできない
+    svc, _, h = recorded(tmp_path, audio)
+    lfr, sbc = h['LFR']['id'], h['SBC']['id']
+    svc.merge_history([lfr, sbc])
+    svc.delete_duplicate(sbc)
+    s = by_station(svc)['SBC']
+    assert s['mergeable'] and not s['audio']['available']
+    q = third(svc, audio, tmp_path)
+    out = svc.merge_history([sbc, q])
+    assert {out['kept']['id'], *(m['id'] for m in out['merged'])} == {lfr, q}
 
 
 # ---------------- 再録音 ----------------

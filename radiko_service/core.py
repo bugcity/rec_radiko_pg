@@ -533,9 +533,10 @@ class Service:
             self._validate_rule(snap)
             if res is None:
                 res = Reservation(station=p.station, start=p.start, end=p.end, title=p.title, pfm=p.pfm, img=p.img)
+            # 写しは常に持たせ、参照に戻すかは予約生成の定義に任せる（由来のルールが選べばそのルールの参照に戻り、
+            # 選ばなければ写しの予約として残る。予約し直した放送が予約生成で消えることはない）
             res.state = RES_SCHEDULED
-            if not res.rule_ids:
-                res.snapshot = snap.to_dict()
+            res.snapshot = snap.to_dict()
             self.db.save_reservation(res, self.now_str())
             self.regenerate()
             return self.reservation_dict(self.db.reservation_by_key(key))
@@ -616,21 +617,27 @@ class Service:
         return d
 
     def jobs(self, states=(RES_SCHEDULED,)) -> list[dict]:
-        """録音ジョブ（連結まとまり）。予約は放送ごと、ジョブはファイルごと。"""
-        res = self.db.reservations(f'WHERE state IN ({",".join("?" * len(states))})', states)
+        """録音ジョブ（連結まとまり）。予約は放送ごと、ジョブはファイルごと。
+
+        連結まとまりは同じ状態の予約どうしで作る（予約中の枠と取消の枠は連結しない）。予約中のまとまりが
+        録音するファイルで、ほかの状態のまとまりも同じ定義で作るので、表示と録音が一致する。開始順。
+        """
         rules = {r.id: r for r in self.db.rules()}
-        items = planner.items_from_reservations(res, rules)
-        by_key = {r.key: r for r in res}
         out = []
-        for g in planner.group_items(items, self.settings):
-            parts = [by_key[it.key] for it in g]
-            tags = planner.render_group(g, self.settings)
-            out.append({'parts': parts, 'rule': g[0].rule, 'tags': tags,
-                        'record_at': self.settings.record_at(parts[-1].end),
-                        'deadline': self.settings.deadline(parts[0].start)})
+        for st in dict.fromkeys(states):
+            res = self.db.reservations('WHERE state = ?', (st,))
+            by_key = {r.key: r for r in res}
+            for g in planner.group_items(planner.items_from_reservations(res, rules), self.settings):
+                parts = [by_key[it.key] for it in g]
+                out.append({'parts': parts, 'rule': g[0].rule, 'tags': planner.render_group(g, self.settings),
+                            'record_at': self.settings.record_at(parts[-1].end),
+                            'deadline': self.settings.deadline(parts[0].start)})
+        out.sort(key=lambda j: (j['parts'][0].start, j['parts'][0].station))
         return out
 
     def upcoming(self, days: int | None = None, include_cancelled: bool = False) -> list[dict]:
+        """予約予定（録音ジョブの単位）。まとまりの枠はすべて同じ状態（jobs）なので、表示する状態と
+        「取り消す / 戻す」の対象が録音と一致する。"""
         states = (RES_SCHEDULED, RES_RECORDING, RES_CANCELLED) if include_cancelled else (RES_SCHEDULED, RES_RECORDING)
         limit = (self.now() + timedelta(days=days)).strftime(TIME_FMT) if days else None
         names = self._rule_names()

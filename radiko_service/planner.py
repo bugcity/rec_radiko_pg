@@ -42,7 +42,7 @@ from .config import DEFAULT_STATION_PRIORITY
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_OPEN_STATES, RES_SCHEDULED,
                      TIME_FMT, parse_time)
 from .templates import render
-from .text import episode_title, normalize, series_key as make_series_key, title_key as make_title_key
+from .text import episode_title, normalize, performer_keys, series_key as make_series_key, title_key as make_title_key
 
 
 @dataclass
@@ -103,14 +103,29 @@ def episode_key_of(title: str, start: str, end: str) -> tuple:
     return (episode_title(title), start, end)
 
 
-def same_broadcast(a: tuple, b: tuple) -> bool:
-    """同一放送回か（予約済みの判定に使う）。a, b は episode_key_of の値。
+def broadcast_of(title: str, start: str, end: str, pfm: str = '') -> tuple:
+    """same_broadcast で比べる放送の値（表記差を除いた番組名・開始・終了・出演者）。"""
+    return (episode_title(title), start, end, performer_keys(pfm))
 
-    番組名（表記差を除く）が同じで、放送時間が重なれば、局や開始・終了が違っても同じ放送回とする
-    （ネット局ごとに枠の切り方や番組名の表記が違う同じ放送）。時間が重ならないもの（時差ネット）は別の放送。
-    開始・終了が同じなら（episode_key が同じなら）必ず同一放送回になる。
+
+def same_broadcast(a: tuple, b: tuple) -> bool:
+    """同一放送回か（予約済みの判定に使う）。a, b は broadcast_of の値。
+
+    放送時間が重なることを必須とし（時間の重ならない時差ネットは別の放送）、そのうえで番組名が次のどちらかなら
+    局や開始・終了が違っても同じ放送回とする（ネット局ごとに枠の切り方や番組名の表記が違う同じ放送）。
+    - 表記差（episode_title。記号・空白・全角半角・末尾の PartN など）を除いて同じ
+    - 片方がもう片方の先頭部分で、出演者が1人以上共通（「新春初笑い」と「新春初笑いSP 2026→2027」のように
+      局が番組名を短く登録したもの）。同じ出演者が同じ時間に別の放送に出ることはないので、時間の重なりと
+      出演者の共通で同じ放送と言える。出演者の分からない放送どうしは先頭部分だけでは同じとしない
+      （「ニュース」と「ニュースワイド…」のような別番組を同じにしないため）。
+    開始・終了・番組名が同じなら（episode_key が同じなら）必ず同一放送回になる。
     """
-    return a[0] == b[0] and a[1] < b[2] and b[1] < a[2]
+    if not (a[1] < b[2] and b[1] < a[2]):
+        return False
+    if a[0] == b[0]:
+        return True
+    short, long_ = sorted((a[0], b[0]), key=len)
+    return bool(short) and long_.startswith(short) and bool(a[3] & b[3])
 
 
 class ProgramSource(Protocol):

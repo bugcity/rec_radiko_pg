@@ -134,3 +134,91 @@ def test_different_title_overlapping_is_still_recommended(tmp_path):
                                            start=D + '010000', end=D + '020000')]})
     svc.reserve_once(('LFR', D + '000000', D + '043000'))
     assert recs(svc) == [('OBC', D + '010000', [])]
+
+
+# ---- 実データ（LXC 124）: LFR は3分割で予約、ネット局は枠も表記も違う ----
+LFR1 = '三四郎のオールナイトニッポン ～新春初笑いSP 2026→2027～'
+LFR2 = '三四郎のオールナイトニッポン ～新春初笑いSP 2026→2027～ Part2'
+LFR3 = '三四郎のオールナイトニッポン ～新春初笑いSP 2026→2027～ Part3'
+BSS = '三四郎のオールナイトニッポン　新春初笑いSP 2026→2027'
+RNB = '三四郎のオールナイトニッポン 新春初笑いSP 2026→2027'
+BSN = '三四郎のオールナイトニッポン　新春初笑い'
+SBC = '三四郎のオールナイトニッポン　新春初笑いＳＰ　２０２６－２０２７'
+T0, T1, T3, T45 = D + '000000', D + '010000', D + '030000', D + '043000'
+
+
+def build_split(tmp_path, bsn_pfm=PFM, extra=None):
+    data = {
+        'LFR': [prog(station='LFR', title=LFR1, pfm=PFM, start=T0, end=D + '005800'),
+                prog(station='LFR', title=LFR2, pfm=PFM, start=T1, end=T3),
+                prog(station='LFR', title=LFR3, pfm=PFM, start=T3, end=T45)],
+        'BSS': [prog(station='BSS', title=BSS, pfm=PFM, start=T1, end=T3),
+                prog(station='BSS', title=BSS, pfm=PFM, start=T3, end=T45)],
+        'RNB': [prog(station='RNB', title=RNB, pfm=PFM, start=T1, end=T45)],
+        'BSN': [prog(station='BSN', title=BSN, pfm=bsn_pfm, start=T1, end=T3),
+                prog(station='BSN', title=BSN, pfm=bsn_pfm, start=T3, end=T45)],
+        'SBC': [prog(station='SBC', title=SBC, pfm=PFM, start=T1, end=T45)],
+    }
+    for st, ps in (extra or {}).items():
+        data.setdefault(st, []).extend(ps)
+    svc, _ = make_service(tmp_path, data, now='20261230120000')
+    svc.fetch_programs()
+    for start in ('20261201030000', '20261208030000'):
+        svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': start, 'end': start,
+                            'title': '三四郎の特番 過去', 'pfm': PFM, 'rule_name': 'x', 'status': 'success',
+                            'finished_at': start})
+    return svc
+
+
+def reserve_split(svc):
+    return [svc.reserve_once(('LFR', s, e))['id'] for s, e in ((T0, D + '005800'), (T1, T3), (T3, T45))]
+
+
+def test_split_reservation_hides_other_stations_notation(tmp_path):
+    svc = build_split(tmp_path)
+    assert len(recs(svc)) > 0
+    reserve_split(svc)
+    # Part2/Part3（末尾の分割表記）、→ と －、～ と空白の差、短い表記（BSN、出演者が共通）もすべて同じ放送
+    assert recs(svc) == []
+
+
+def test_each_split_part_hides_only_overlapping_slots(tmp_path):
+    svc = build_split(tmp_path)
+    # Part2（01:00-03:00）だけ予約: 時間の重なる BSS/BSN の 01:00、RNB/SBC の 01:00-04:30 は消え、
+    # 03:00 の BSS/BSN と LFR の Part1・Part3 は残る
+    svc.reserve_once(('LFR', T1, T3))
+    assert recs(svc) == [('LFR', T0, []), ('LFR', T3, ['BSS']), ('BSN', T3, [])]
+
+
+def test_short_title_without_common_performer_is_still_recommended(tmp_path):
+    # 先頭部分が一致しても出演者が共通でなければ同じ放送としない（BSN の出演者が別人）。
+    # 出演者の一致で提案される別の番組（同じ時間の「三四郎のオールナイトニッポン」で始まる別人の番組）は消さない
+    other = 'ゲスト（別の人）'
+    svc = build_split(tmp_path, bsn_pfm=other + '、三四郎ファン')
+    svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': '20261215030000', 'end': '20261215030000',
+                        'title': '別の番組 過去', 'pfm': '三四郎ファン', 'rule_name': 'x', 'status': 'success',
+                        'finished_at': '20261215030000'})
+    svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': '20261216030000', 'end': '20261216030000',
+                        'title': '別の番組 過去2', 'pfm': '三四郎ファン', 'rule_name': 'x', 'status': 'success',
+                        'finished_at': '20261216030000'})
+    reserve_split(svc)
+    assert recs(svc) == [('BSN', T1, []), ('BSN', T3, [])]
+
+
+def test_prefix_needs_overlap_and_is_not_applied_to_time_shifted(tmp_path):
+    # 時差ネット: 短い表記・分割表記でも時間が重ならなければ別の放送として出す
+    svc = build_split(tmp_path, extra={
+        'HBC': [prog(station='HBC', title=BSN, pfm=PFM, start=D + '220000', end=D + '233000')],
+        'OBC': [prog(station='OBC', title=LFR2, pfm=PFM, start='20270102010000', end='20270102030000')]})
+    reserve_split(svc)
+    # 並びは種類（特番が先）→ 開始
+    assert recs(svc) == [('OBC', '20270102010000', []), ('HBC', D + '220000', [])]
+
+
+def test_episode_title_absorbs_part_and_separators():
+    from radiko_service.text import episode_title as e
+    assert e(LFR1) == e(LFR2) == e(LFR3) == e(BSS) == e(RNB) == e(SBC)
+    assert e('番組 パート2') == e('番組 その2') == e('番組 第2部') == e('番組 PartⅡ') == e('番組')
+    # 末尾の単なる数字・途中の番号は消さない
+    assert e('三四郎のオールナイトニッポン0') != e('三四郎のオールナイトニッポン')
+    assert e('Part2 の番組') != e('の番組')

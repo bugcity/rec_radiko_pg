@@ -22,7 +22,7 @@ from . import notifier as notify_mod
 from .notifier import FAILURE, SUCCESS, Notifier
 from .programs import ProgramStore
 from .radiko_api import RadikoClient
-from .text import series_key as make_series_key, title_key as make_title_key
+from .text import series_key as make_series_key, split_performers, title_key as make_title_key
 from .recorder import Recorder, RecordError
 
 logger = logging.getLogger(__name__)
@@ -431,8 +431,9 @@ class Service:
         - genre_new: よく録るジャンルで、番組名・説明に「新番組」とある番組
         同じ番組（連結キーが同じ）を録ったことがあるものは、録り逃しではなく別枠の再放送などとみなして除く。
         提案の単位は放送回（planner.episode_key: 表記差を除いた番組名・開始・終了。局を問わない）。
-        - 予約済み（取消以外。束ねた元を含む）の放送と同一放送回（planner.same_broadcast: 番組名が表記差を除いて同じで、
-          放送時間が重なる。局・開始・終了は問わない）なら出さない。時間の重ならない時差ネットは別の放送として出す。
+        - 予約済み（取消以外。束ねた元を含む）の放送と同一放送回（planner.same_broadcast: 放送時間が重なり、番組名が
+          表記差を除いて同じか、片方が片方の先頭部分で出演者が共通。局・開始・終了は問わない）なら出さない。
+          時間の重ならない時差ネットは別の放送として出す。
         - 同じ放送回が複数局にあれば1件にまとめ、代表局を出す。代表局は予約の局選択と同じ順位
           （設定の station_priority → 局コード）。ほかの局は other_stations に出す。
         内容による集約で重複とした録音は、同じ録音を2回数えないよう根拠から除く。
@@ -452,18 +453,21 @@ class Service:
                 genres.setdefault(g, []).append(h)
         frequent = {k: v for k, v in perf.items() if len(v) >= 2}
         top_genres = {k: v for k, v in sorted(genres.items(), key=lambda kv: -len(kv[1]))[:3] if len(v) >= 2}
-        # 予約済みの放送回（予約した放送と、その予約が代わりに録る束ねた元）
-        # 番組名（表記差を除く）ごとに引く。判定は planner.same_broadcast（時間が重なれば他局・枠違いも同じ放送回）
-        reserved: dict[str, list[tuple]] = {}
+        # 予約済みの放送（予約した放送と、その予約が代わりに録る束ねた元）。判定は planner.same_broadcast
+        # （時間が重なり、番組名が表記差を除いて同じか、片方が片方の先頭部分で出演者が共通なら同一放送回）。
+        # 束ねた元は出演者を持たないので番組表から引く（番組表になければ出演者なしとして扱う）
+        reserved: list[tuple] = []
         for r in self.db.reservations():
             if r.state == RES_CANCELLED:
                 continue
-            for k in [planner.episode_key_of(r.title, r.start, r.end)] + [
-                    planner.episode_key_of(b['title'], b['start'], b['end']) for b in r.bundled]:
-                reserved.setdefault(k[0], []).append(k)
+            reserved.append(planner.broadcast_of(r.title, r.start, r.end, r.pfm))
+            for b in r.bundled:
+                bp = self.store.get((b['station'], b['start'], b['end']))
+                reserved.append(planner.broadcast_of(b['title'], b['start'], b['end'], bp.pfm if bp else ''))
 
-        def is_reserved(ep: tuple) -> bool:
-            return any(planner.same_broadcast(ep, k) for k in reserved.get(ep[0], []))
+        def is_reserved(progs: list[Program]) -> bool:
+            cands = [planner.broadcast_of(p.title, p.start, p.end, p.pfm) for p in progs]
+            return any(planner.same_broadcast(c, k) for c in cands for k in reserved)
         rank = planner.ranker(self.settings.station_priority)
         now = self.now_str()
 
@@ -495,7 +499,7 @@ class Service:
             episodes.setdefault(planner.episode_key(p), []).append(p)
         out = []
         for ep, progs in episodes.items():
-            if is_reserved(ep):
+            if is_reserved(progs):
                 continue
             progs.sort(key=lambda p: (rank(p.station), p.station))
             if any(make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series for p in progs):
@@ -1065,11 +1069,3 @@ class Service:
 def counts_for(rule_id: int, db: Database) -> int:
     return db.q("SELECT COUNT(*) AS n FROM reservation_rules rr JOIN reservations r ON r.id = rr.reservation_id"
                 " WHERE rr.rule_id = ? AND r.state = 'scheduled'", (rule_id,))[0]['n']
-
-
-_PERF_SPLIT = re.compile(r'[、,，/／（）()「」\n]')
-
-
-def split_performers(pfm: str) -> list[str]:
-    """出演者欄を名前に分ける。'・' と空白は名前の一部（例: リリー・フランキー）なので区切らない。"""
-    return [x.strip() for x in _PERF_SPLIT.split(pfm or '') if len(x.strip()) >= 2]

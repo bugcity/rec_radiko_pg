@@ -263,6 +263,26 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         """テスト通知を送る。body に設定を渡すと保存せずにその設定で送る。"""
         return svc.test_notify(body)
 
+    @app.get('/api/settings/once')
+    def once_template_settings():
+        """「この回だけ録音」の保存先とタグ（album/title/filename/storage_dir）。空の項目は既定値。"""
+        return svc.once_template_settings()
+
+    @app.put('/api/settings/once')
+    def update_once_template(body: dict = Body(...)):
+        """「この回だけ録音」の保存先とタグを保存する。再起動後も保持する。既に予約した回は変わらない。"""
+        return svc.update_once_template(body.get('template', body))
+
+    @app.delete('/api/settings/once')
+    def reset_once_template():
+        """「この回だけ録音」の保存先とタグを既定値に戻す。"""
+        return svc.reset_once_template()
+
+    @app.post('/api/settings/once/preview')
+    def preview_once_template(body: dict = Body(...)):
+        """保存せずに、そのテンプレートで録ったときの保存先とタグの例を返す。"""
+        return svc.once_template_example(body.get('template', body))
+
     # ---- Web UI ----
     if WEB_DIR.exists():
         app.mount('/static', StaticFiles(directory=WEB_DIR), name='static')

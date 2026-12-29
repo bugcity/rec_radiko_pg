@@ -519,7 +519,7 @@ class Service:
             snap = Rule(name=name or f'この回だけ: {p.title}',
                         condition={'and': [{'field': 'station', 'op': 'exact', 'value': p.station},
                                            {'field': 'title', 'op': 'exact', 'value': p.title}]},
-                        template=template or {})
+                        template=self.once_template(template))
             self._validate_rule(snap)
             if res is None:
                 res = Reservation(station=p.station, start=p.start, end=p.end, title=p.title, pfm=p.pfm, img=p.img)
@@ -529,6 +529,51 @@ class Service:
             self.db.save_reservation(res, self.now_str())
             self.regenerate()
             return self.reservation_dict(self.db.reservation_by_key(key))
+
+    # 「この回だけ」の保存先とタグ。設定（画面で保存し再起動後も保持）を写しのテンプレートの元にする。
+    # 予約時に写しへ書き込むので、設定を変えても既に予約した回は変わらない（写しは予約側の記録）。
+    def once_template(self, template: dict | None = None) -> dict:
+        """「この回だけ」予約の写しに使うテンプレート。設定に、呼び出しで指定した項目を重ねる（空の項目は使わない）。"""
+        saved = self.db.setting('once_template') or {}
+        return {k: v for k, v in {**saved, **(template or {})}.items() if v not in (None, '')}
+
+    def once_template_settings(self) -> dict:
+        """「この回だけ」の保存先とタグの設定。defaults は省略した項目に使う既定値。example は設定で録ったときの例。"""
+        saved = self.db.setting('once_template') or {}
+        return {'template': saved, 'defaults': dict(templates.DEFAULT_TEMPLATE), 'saved': bool(saved),
+                'example': self.once_template_example(saved)}
+
+    def once_template_example(self, template: dict | None = None) -> dict:
+        """テンプレートで録ったときの保存先とタグの例（固定の例の放送で評価する）。"""
+        t = self._normalize_once_template(template)
+        title = 'オードリーのオールナイトニッポン'
+        return {'program': {'station': 'LFR', 'start': '20260106010000', 'title': title, 'pfm': 'オードリー'},
+                **templates.render(t, datetime(2026, 1, 6, 1, 0), pfm='オードリー', radiko_title=title,
+                                   title_key=make_title_key(title, self.cfg.key_strip_regex), station='LFR')}
+
+    @staticmethod
+    def _normalize_once_template(data: dict | None) -> dict:
+        if data is not None and not isinstance(data, dict):
+            raise Invalid('テンプレートは項目名と値の組')
+        t = {k: (v.strip() if isinstance(v, str) else v) for k, v in (data or {}).items()}
+        t = {k: v for k, v in t.items() if v not in (None, '')}
+        try:
+            templates.validate(t)
+        except ValueError as e:
+            raise Invalid(str(e)) from e
+        return t
+
+    def update_once_template(self, data: dict) -> dict:
+        """「この回だけ」の保存先とタグを保存する（空の項目は既定値）。再起動後も保持する。"""
+        t = self._normalize_once_template(data)
+        with self.lock:
+            self.db.set_setting('once_template', t or None)
+        return self.once_template_settings()
+
+    def reset_once_template(self) -> dict:
+        with self.lock:
+            self.db.set_setting('once_template', None)
+        return self.once_template_settings()
 
     def cancel(self, res_id: int) -> dict:
         with self.lock:

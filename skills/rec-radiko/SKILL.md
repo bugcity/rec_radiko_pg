@@ -78,7 +78,7 @@ MCP サーバー `rec-radiko`（`python -m radiko_service.mcp_server`）のツ�
 
 - `list_upcoming(days=7)` で一覧。`record_at` は録音を始める時刻（放送終了の数分後。タイムフリーで録る）。`last_error` があれば失敗して再試行中。
 - 「この回だけ録らない」は `cancel_reservation(reservation_ids=...)`。連結ジョブは全枠の id を渡す。ルールは変わらない。
-- 「この回だけ録る」（単発予約）は `reserve_once(station, start, end)`。ルールは作らない。放送は search_programs で特定し、番組名・日時・局を確かめてから呼ぶ。保存先を変えたいときだけ `template` を渡す。返ってきた `upcoming` の保存先と `record_at` を報告する。
+- 「この回だけ録る」（単発予約）は `reserve_once(station, start, end)`。ルールは作らない。放送は search_programs で特定し、番組名・日時・局を確かめてから呼ぶ。省略した項目は設定画面の「この回だけ録音」の保存先とタグ（未設定なら既定値）。保存先を変えたいときだけ `template` を渡す（渡した項目だけ優先）。返ってきた `upcoming` の保存先と `record_at` を報告する。
 
 ## 録音履歴と失敗
 

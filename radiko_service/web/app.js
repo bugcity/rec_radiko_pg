@@ -713,7 +713,7 @@ async function viewStatus($view) {
 // ---------- 設定 ----------
 const METHOD_JA = { none: 'なし', email: 'メール', slack: 'Slack' };
 async function viewSettings($view) {
-  const s = await api('/api/settings/notify');
+  const [s, once] = await Promise.all([api('/api/settings/notify'), api('/api/settings/once')]);
   const cur = s.settings;
   const method = h('select', {}, Object.entries(METHOD_JA).map(([k, v]) => h('option', { value: k, selected: cur.method === k }, v)));
   const onSuccess = h('input', { type: 'checkbox', checked: cur.on_success });
@@ -758,7 +758,7 @@ async function viewSettings($view) {
     await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
   });
   const d = s.defaults;
-  fill($view, h('h2', {}, '設定'),
+  fill($view, h('h2', {}, '設定'), onceCard(once),
     h('div', { class: 'card' }, h('h3', {}, '通知'),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知方法'), method),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知する'),
@@ -770,6 +770,43 @@ async function viewSettings($view) {
       h('p', { class: 'muted' }, 'テスト送信は入力中の内容で送る（保存はしない）。'),
       s.saved ? h('p', { class: 'muted' }, `service.yaml の値: ${METHOD_JA[d.method] || d.method}、成功時 ${d.on_success ? 'オン' : 'オフ'}、失敗時 ${d.on_failure ? 'オン' : 'オフ'}` +
         (d.email.receiver ? `、宛先 ${d.email.receiver}` : '')) : null));
+}
+
+// 「この回だけ録音」の保存先とタグ。空の項目は既定値（placeholder）。artist は放送ごとの出演者で決まる
+const ONCE_FIELDS = [['storage_dir', '保存先ディレクトリ', 'storage_dir からの相対。/ で階層'], ['filename', 'ファイル名', '.m4a は自動で付く'],
+  ['album', 'album', ''], ['title', 'title', '']];
+function onceCard(once) {
+  const inputs = Object.fromEntries(ONCE_FIELDS.map(([k]) => [k, h('input', { name: k, size: 36, value: once.template[k] || '', placeholder: once.defaults[k] })]));
+  const form = () => Object.fromEntries(ONCE_FIELDS.map(([k]) => [k, inputs[k].value.trim()]).filter(([, v]) => v));
+  const example = h('div', { class: 'muted' });
+  const showExample = (e) => fill(example, `例（${e.program.title} ${when(e.program.start)}、出演者 ${e.program.pfm}）: `,
+    h('div', {}, `保存先: ${e.storage_dir}/${e.filename}`), h('div', {}, `artist: ${e.artist} / album: ${e.album} / title: ${e.title}`));
+  showExample(once.example);
+  let seq = 0;
+  const preview = async () => {
+    const my = ++seq;
+    try {
+      const e = await api('/api/settings/once/preview', { method: 'POST', body: { template: form() } });
+      if (my === seq) showExample(e);
+    } catch (err) { if (my === seq) fill(example, badge('failed', 'エラー'), ' ', err.message); }
+  };
+  Object.values(inputs).forEach((i) => { i.oninput = preview; });
+  const save = h('button', { class: 'primary' }, '保存');
+  save.onclick = busy(save, async () => { await api('/api/settings/once', { method: 'PUT', body: { template: form() } }); toast('保存した'); render(); });
+  const reset = h('button', { class: 'danger' }, '既定値に戻す');
+  reset.disabled = !once.saved;
+  reset.onclick = busy(reset, async () => {
+    if (!confirm('「この回だけ録音」の保存先とタグを既定値に戻す')) return;
+    await api('/api/settings/once', { method: 'DELETE' }); toast('既定値に戻した'); render();
+  });
+  return h('div', { class: 'card' }, h('h3', {}, '「この回だけ録音」の保存先とタグ'),
+    ONCE_FIELDS.map(([k, label, note]) => h('div', { class: 'row' }, h('span', { class: 'label' }, label), inputs[k], note ? h('span', { class: 'muted' }, note) : null)),
+    h('div', { class: 'row' }, h('span', { class: 'label' }, 'artist'), h('span', {}, '放送ごとの出演者（固定。ルールと同じく設定しない）')),
+    example,
+    h('div', { class: 'row' }, save, reset),
+    h('p', { class: 'muted' }, '空の項目は既定値（灰色の値）。strftime の書式（%Y%m%d など）と {title_key} {radiko_title} {pfm} {artist} {station}、title 以降は {album}、保存先・ファイル名は {title} も使える。'),
+    h('p', { class: 'muted' }, (once.saved ? 'サービスに保存した設定で予約する（再起動後も保持する）。' : '既定値で予約する。') +
+      '予約したときの設定を予約側に記録するので、変えても既に予約した回は変わらない。'));
 }
 
 let renderSeq = 0;

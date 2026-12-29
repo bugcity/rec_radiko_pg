@@ -320,6 +320,7 @@ function treeEditor(getRoot, setRoot, onChange) {
       h('select', { onchange: (e) => edit(() => { node.op = e.target.value; }) }, META.ops.map((o) => h('option', { value: o, selected: node.op === o }, OP_JA[o]))),
       val,
       h('button', { title: 'この条件をグループにする', onclick: () => edit(() => replace({ and: [node] })) }, '⊕'),
+      h('button', { title: 'この条件に一致する番組を除外する条件に変える', onclick: () => edit(() => replace({ not: node })) }, 'NOTにする'),
       delBtn('×', 'この枠の条件を削除する', replace));
   }
   function drawTools() {

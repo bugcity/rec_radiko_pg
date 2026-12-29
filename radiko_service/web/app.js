@@ -605,10 +605,15 @@ function askMerge(items) {
     h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
 }
 
+// 録音履歴の表示件数の選択肢（先頭が既定）
+const HISTORY_LIMITS = [10, 50, 100, 200];
+
 async function viewHistory($view) {
   const q = params();
   const status = q.status || '';
-  const list = await api('/api/history?limit=200' + (status ? `&status=${status}` : ''));
+  const limit = HISTORY_LIMITS.includes(+q.limit) ? +q.limit : HISTORY_LIMITS[0];
+  const link = (o) => '#/history?' + new URLSearchParams({ ...(status ? { status } : {}), limit, ...o }).toString();
+  const list = await api(`/api/history?limit=${limit}` + (status ? `&status=${status}` : ''));
   const picked = new Set();
   const mergeBtn = h('button', { disabled: true }, '選んだ録音を同じ内容として集約');
   const count = h('span', { class: 'muted' }, '');
@@ -616,8 +621,10 @@ async function viewHistory($view) {
   mergeBtn.onclick = () => askMerge(list.filter((x) => picked.has(x.id)));
   update();
   fill($view, h('h2', {}, '録音履歴'),
-    h('div', { class: 'row' }, h('select', { onchange: (e) => go('#/history?status=' + e.target.value) },
+    h('div', { class: 'row' }, h('select', { onchange: (e) => go(link({ status: e.target.value })) },
       h('option', { value: '', selected: !status }, 'すべて'), h('option', { value: 'success', selected: status === 'success' }, '成功'), h('option', { value: 'failed', selected: status === 'failed' }, '失敗')),
+      h('select', { title: '表示する件数（新しい順）', onchange: (e) => go(link({ limit: e.target.value })) },
+        HISTORY_LIMITS.map((n) => h('option', { value: n, selected: n === limit }, `直近${n}件`))),
       mergeBtn, count),
     list.length ? list.map((x) => {
       const cb = x.mergeable ? h('input', { type: 'checkbox', title: '同じ内容として集約する録音に選ぶ', onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;

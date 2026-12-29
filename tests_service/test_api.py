@@ -119,3 +119,17 @@ def test_recommendations_with_evidence(tmp_path):
     assert ('performer', '三四郎のオールナイトニッポン0') in titles
     assert all(t != '関係ない番組' for _, t in titles)
     assert rec[0]['evidence'][0]['title'] == '三四郎のANN0 過去' and '三四郎' in rec[0]['reason']
+
+
+def test_history_limit_returns_latest(client):
+    # 録音履歴の表示件数（画面の 10 / 50 / 100 / 200 件）は limit で直近の N 件を返すことに依る
+    c, svc, _ = client
+    for i in range(12):
+        svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': f'202601{i + 1:02d}010000',
+                            'end': f'202601{i + 1:02d}020000', 'title': f'回{i}', 'status': 'success' if i % 2 else 'failed',
+                            'finished_at': f'202601{i + 1:02d}020500'})
+    got = c.get('/api/history', params={'limit': 10}).json()
+    assert [x['title'] for x in got] == [f'回{i}' for i in range(11, 1, -1)]
+    got = c.get('/api/history', params={'limit': 3, 'status': 'success'}).json()
+    assert [x['title'] for x in got] == ['回11', '回9', '回7']
+    assert len(c.get('/api/history', params={'limit': 200}).json()) == 12

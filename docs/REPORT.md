@@ -656,10 +656,11 @@
   - `uv run --group service pytest -q tests_service` → `212 passed in 32.07s`（追加 8 件）
   - `node --check radiko_service/web/app.js` → OK
   - 現行版: `uv run pytest -q test_radiko.py` → `44 passed in 0.20s`。現行版のファイルはブランチ起点 199bffc から差分なし（`git diff --stat 199bffc -- …` が空）。
-  - 実ブラウザ確認: 未実施。この環境では headless Chromium（Playwright）が共有ライブラリ `libnspr4.so` がなく起動しなかった（システムパッケージは入れていない）。画面の動作は未確認なので、実機で `#/settings` の「お気に入り局」で追加・↑↓・削除・保存し、番組表の既定表示が変わることを確認してほしい。
-- 残件:
-  - 上記の実ブラウザ確認。
-  - 判断に迷って止めた点はない（`docs/QUESTIONS.md` への追記なし）。
+  - 実ブラウザ確認（手動、headless Chromium / Playwright、偽の番組表（局一覧は LFR / OBC）と favorites `[LFR, TBS, QRR]` の service.yaml で一時サービス）:
+    番組表の既定の列は `LFR, TBS, QRR`。「お気に入りを編集」で `#/settings` に移り、「お気に入り局」の枠に `LFR`・`TBS [局一覧にない局]`・`QRR [局一覧にない局]` が並び、追加のセレクトには `OBC` だけが出た。
+    TBS・QRR を削除し、OBC を追加して ↑ で先頭にすると `OBC, LFR`。保存して再読み込みしても `OBC, LFR` のままで「サービスに保存した値を使っている」と表示された。番組表の既定の列は `OBC, LFR` になった。
+    地域を選ぶと `#/guide?region=関東&…`、「お気に入りに戻す」で `#/guide?stations=OBC,LFR&…`（地域選択の導線は従来どおり）。「service.yaml の値に戻す」で `LFR, TBS, QRR` に戻った。JS エラーなし。
+- 残件: なし（判断に迷って止めた点もない。`docs/QUESTIONS.md` への追記なし）。
 
 ## YYYY-MM-DD 段階N: タイトル
 

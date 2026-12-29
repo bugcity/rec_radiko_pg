@@ -103,6 +103,16 @@ def episode_key_of(title: str, start: str, end: str) -> tuple:
     return (episode_title(title), start, end)
 
 
+def same_broadcast(a: tuple, b: tuple) -> bool:
+    """同一放送回か（予約済みの判定に使う）。a, b は episode_key_of の値。
+
+    番組名（表記差を除く）が同じで、放送時間が重なれば、局や開始・終了が違っても同じ放送回とする
+    （ネット局ごとに枠の切り方や番組名の表記が違う同じ放送）。時間が重ならないもの（時差ネット）は別の放送。
+    開始・終了が同じなら（episode_key が同じなら）必ず同一放送回になる。
+    """
+    return a[0] == b[0] and a[1] < b[2] and b[1] < a[2]
+
+
 class ProgramSource(Protocol):
     def candidates(self, condition: dict, since: str = '') -> list[Program]:
         """条件に一致しうる番組（開始が since 以降）。一致するものはすべて含む。開始・局の順。"""

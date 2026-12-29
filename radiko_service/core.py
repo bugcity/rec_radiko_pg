@@ -431,7 +431,8 @@ class Service:
         - genre_new: よく録るジャンルで、番組名・説明に「新番組」とある番組
         同じ番組（連結キーが同じ）を録ったことがあるものは、録り逃しではなく別枠の再放送などとみなして除く。
         提案の単位は放送回（planner.episode_key: 表記差を除いた番組名・開始・終了。局を問わない）。
-        - 同じ放送回のどれかの局の放送が予約済み（取消以外。束ねた元を含む）なら、その放送回は出さない。
+        - 予約済み（取消以外。束ねた元を含む）の放送と同一放送回（planner.same_broadcast: 番組名が表記差を除いて同じで、
+          放送時間が重なる。局・開始・終了は問わない）なら出さない。時間の重ならない時差ネットは別の放送として出す。
         - 同じ放送回が複数局にあれば1件にまとめ、代表局を出す。代表局は予約の局選択と同じ順位
           （設定の station_priority → 局コード）。ほかの局は other_stations に出す。
         内容による集約で重複とした録音は、同じ録音を2回数えないよう根拠から除く。
@@ -452,12 +453,17 @@ class Service:
         frequent = {k: v for k, v in perf.items() if len(v) >= 2}
         top_genres = {k: v for k, v in sorted(genres.items(), key=lambda kv: -len(kv[1]))[:3] if len(v) >= 2}
         # 予約済みの放送回（予約した放送と、その予約が代わりに録る束ねた元）
-        reserved = set()
+        # 番組名（表記差を除く）ごとに引く。判定は planner.same_broadcast（時間が重なれば他局・枠違いも同じ放送回）
+        reserved: dict[str, list[tuple]] = {}
         for r in self.db.reservations():
             if r.state == RES_CANCELLED:
                 continue
-            reserved.add(planner.episode_key_of(r.title, r.start, r.end))
-            reserved.update(planner.episode_key_of(b['title'], b['start'], b['end']) for b in r.bundled)
+            for k in [planner.episode_key_of(r.title, r.start, r.end)] + [
+                    planner.episode_key_of(b['title'], b['start'], b['end']) for b in r.bundled]:
+                reserved.setdefault(k[0], []).append(k)
+
+        def is_reserved(ep: tuple) -> bool:
+            return any(planner.same_broadcast(ep, k) for k in reserved.get(ep[0], []))
         rank = planner.ranker(self.settings.station_priority)
         now = self.now_str()
 
@@ -489,7 +495,7 @@ class Service:
             episodes.setdefault(planner.episode_key(p), []).append(p)
         out = []
         for ep, progs in episodes.items():
-            if ep in reserved:
+            if is_reserved(ep):
                 continue
             progs.sort(key=lambda p: (rank(p.station), p.station))
             if any(make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series for p in progs):

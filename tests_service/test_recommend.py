@@ -70,3 +70,67 @@ def test_merged_duplicate_recording_is_not_evidence(tmp_path):
     svc.db.set_history_dedupe(rows[0]['id'], {'state': 'merged', 'into': rows[1]['id']})
     # 同じ録音を2回数えないので、よく録る出演者（2回以上）にならない
     assert svc.recommendations() == []
+
+
+# ---- 同一放送回（番組名が表記差を除いて同じで、放送時間が重なる）は他局・枠違いでも予約済み ----
+# 実データ: 2027-01-01 三四郎の新春特番。LFR は 00:00-04:30、STV は 00:00-01:00、BSS ほかは 01:00-03:00 で、
+# 番組名の表記（～・空白・全角空白）も局ごとに違う。
+SP_LFR = '三四郎のオールナイトニッポン ～新春初笑いSP 2026→2027～'
+SP_STV = '三四郎のオールナイトニッポン  新春初笑いSP 2026 →2027'
+SP_BSS = '三四郎のオールナイトニッポン　新春初笑いSP 2026→2027'
+D = '20270101'
+
+
+def build_sp(tmp_path, extra=None):
+    data = {
+        'LFR': [prog(station='LFR', title=SP_LFR, pfm=PFM, start=D + '000000', end=D + '043000')],
+        'STV': [prog(station='STV', title=SP_STV, pfm=PFM, start=D + '000000', end=D + '010000')],
+        'BSS': [prog(station='BSS', title=SP_BSS, pfm=PFM, start=D + '010000', end=D + '030000')],
+        'RKB': [prog(station='RKB', title=SP_BSS, pfm=PFM, start=D + '010000', end=D + '030000')],
+    }
+    for st, ps in (extra or {}).items():
+        data.setdefault(st, []).extend(ps)
+    svc, _ = make_service(tmp_path, data, now='20261230120000')
+    svc.fetch_programs()
+    for start in ('20261201030000', '20261208030000'):
+        svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': start, 'end': start,
+                            'title': '三四郎の特番 過去', 'pfm': PFM, 'rule_name': 'x', 'status': 'success',
+                            'finished_at': start})
+    return svc
+
+
+def test_same_broadcast_on_other_stations_with_other_slots_is_not_recommended(tmp_path):
+    svc = build_sp(tmp_path)
+    # 予約前は局・枠ごとに出る（開始・終了の違う放送は1件にまとめない）
+    assert recs(svc) == [('LFR', D + '000000', []), ('STV', D + '000000', []), ('BSS', D + '010000', ['RKB'])]
+    res = svc.reserve_once(('LFR', D + '000000', D + '043000'))
+    assert recs(svc) == []
+    svc.cancel(res['id'])
+    assert len(recs(svc)) == 3
+
+
+def test_same_broadcast_bundled_into_reservation_is_not_recommended(tmp_path):
+    svc = build_sp(tmp_path)
+    # 別の放送の予約の束ねた元に LFR の放送がある。STV・BSS もその束ねた元と時間が重なるので予約済み
+    r = Reservation(station='SBC', start=D + '000000', end=D + '003000', title='別の番組', state=RES_SCHEDULED,
+                    bundled=[{'station': 'LFR', 'start': D + '000000', 'end': D + '043000', 'title': SP_LFR,
+                              'reason': '時間が重なる', 'rule_id': None}])
+    svc.db.save_reservation(r, svc.now_str())
+    assert recs(svc) == []
+
+
+def test_time_shifted_broadcast_is_still_recommended(tmp_path):
+    # 時差ネット: 同じ番組名でも時間が重ならない放送は別の放送。予約済みにしない
+    svc = build_sp(tmp_path, {'HBC': [prog(station='HBC', title=SP_STV, pfm=PFM, start=D + '220000', end=D + '233000')],
+                              'LFR': [prog(station='LFR', title=SP_LFR, pfm=PFM, start=D + '043000', end=D + '050000')]})
+    svc.reserve_once(('LFR', D + '000000', D + '043000'))
+    # 終了と開始が接するだけ（04:30）は重ならない
+    assert recs(svc) == [('LFR', D + '043000', []), ('HBC', D + '220000', [])]
+
+
+def test_different_title_overlapping_is_still_recommended(tmp_path):
+    # 時間が重なっても番組名が違えば別の放送回
+    svc = build_sp(tmp_path, {'OBC': [prog(station='OBC', title='三四郎の新春特番 Part2', pfm=PFM,
+                                           start=D + '010000', end=D + '020000')]})
+    svc.reserve_once(('LFR', D + '000000', D + '043000'))
+    assert recs(svc) == [('OBC', D + '010000', [])]

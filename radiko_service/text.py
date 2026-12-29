@@ -31,9 +31,12 @@ def normalize(text: str) -> str:
 
 
 def episode_title(text: str) -> str:
-    """同一放送回の判定用。語や回数は消さず、表記差だけを消す（現行版の規則に # を加えたもの。normalize と同じ理由）。"""
+    """同一放送回の判定用。語や回数は消さず、表記差だけを消す（現行版の規則に # を加えたもの。normalize と同じ理由）。
+
+    全角の ～ は NFKC で半角の ~ になるので ~ も消す（～ を消す規則が NFKC の後では効いていなかった）。
+    """
     text = unicodedata.normalize('NFKC', text or '').casefold()
-    return re.sub(r'[\s!！?？・･:：～〜()\[\]【】「」『』#♯]', '', text)
+    return re.sub(r'[\s!！?？・･:：~～〜()\[\]【】「」『』#♯]', '', text)
 
 
 def strip_suffixes(text: str, patterns: list[str]) -> str:

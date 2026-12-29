@@ -510,14 +510,28 @@ function dedupeInfo(x) {
   const why = (e) => e && e.method === 'manual' ? `根拠: 録音履歴から手動で集約（選んだ録音 ${(e.selected || []).map((i) => '#' + i).join(', ')}）`
     : e ? `根拠: 先頭${e.thresholds ? e.thresholds.compare_seconds : '?'}秒の音声指紋 ビット誤り率 ${pct(e.ber)}（しきい値 ${pct(e.thresholds && e.thresholds.max_ber)}）、一致ブロック ${pct(e.match_ratio)}（${e.blocks}ブロック）、ずれ ${e.offset_seconds}秒、長さ ${(e.durations_seconds || []).join(' / ')}秒` : '';
   if (d.state === 'merged' || d.state === 'duplicate') {
+    const deleted = d.state === 'merged' && d.deleted_at;
     const undo = h('button', {}, '集約を取り消す');
     undo.onclick = busy(undo, async () => { await api(`/api/history/${x.id}/restore-duplicate`, { method: 'POST' }); toast('元に戻した'); render(); });
+    const del = h('button', { class: 'danger' }, '重複ファイルを今すぐ削除');
+    del.onclick = () => openModal(
+      h('h2', {}, '重複ファイルを今すぐ削除する'),
+      h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
+      h('p', {}, `削除するファイル: ${d.moved_to}`),
+      h('p', { class: 'muted' }, `残した録音（履歴 #${d.into}: ${d.into_filepath || ''}）は削除しない。`),
+      h('p', {}, '削除すると集約を取り消せなくなる（元の場所に戻せない）。'),
+      h('div', { class: 'row' },
+        (() => { const ok = h('button', { class: 'danger' }, '削除する'); ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/delete-duplicate`, { method: 'POST' }); closeModal(); toast('重複ファイルを削除した'); render(); }); return ok; })(),
+        h('button', { onclick: closeModal }, 'やめる')));
+    const byWhom = d.deleted_by === 'user' ? '手動で削除' : `保存期間（${META && META.quarantine_days != null ? META.quarantine_days + '日' : 'quarantine_days'}）を過ぎて削除`;
     return h('div', { class: 'card' },
-      h('div', {}, badge('changed', '重複として集約'), ` 履歴 #${d.into}（${stationName(d.into_station)} ${when(d.into_start)}）に残した`),
+      h('div', {}, badge('changed', '重複として集約'), deleted ? ' ' : null, deleted ? badge('failed', '重複ファイルを削除済み') : null,
+        ` 履歴 #${d.into}（${stationName(d.into_station)} ${when(d.into_start)}）に残した`),
       h('div', { class: 'muted' }, why(d.evidence)),
       h('div', { class: 'muted' }, `残す方の決め方: ${d.keep_order}`),
-      h('div', { class: 'muted' }, d.state === 'merged' ? `ファイル: ${d.original_path} → ${d.moved_to}${d.deleted_at ? `（${when(d.deleted_at)} に削除済み）` : ''}` : 'ファイルは動かしていない（action: report）'),
-      d.deleted_at ? null : h('div', { class: 'row' }, undo));
+      h('div', { class: 'muted' }, d.state === 'merged' ? `ファイル: ${d.original_path} → ${d.moved_to}` : 'ファイルは動かしていない（action: report）'),
+      deleted ? h('div', {}, `${when(d.deleted_at)} に${byWhom}した。集約は取り消せない。`) : null,
+      deleted ? null : h('div', { class: 'row' }, undo, d.state === 'merged' ? del : null));
   }
   const parts = [];
   if (d.state === 'kept') parts.push(h('div', {}, badge('ok', '重複を集約して残した'), ' ', d.merged.map((m) => `#${m.id} ${stationName(m.station)} ${when(m.start)}`).join(' / ')));

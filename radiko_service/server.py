@@ -80,6 +80,7 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         return {'favorites': svc.cfg.favorites, 'now': svc.now_str(),
                 'timefree_days': svc.cfg.recording.timefree_days,
                 'dedupe_action': svc.cfg.dedupe.action,
+                'quarantine_days': svc.cfg.dedupe.quarantine_days,
                 'fields': ['title', 'pfm', 'desc', 'station', 'weekday', 'time'],
                 'ops': ['exact', 'contains', 'prefix', 'regex'],
                 'weekdays': ['月', '火', '水', '木', '金', '土', '日']}
@@ -181,6 +182,11 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     def restore_duplicate(history_id: int):
         """内容による集約を取り消す（移した重複のファイルを元の場所に戻す）。"""
         return svc.restore_duplicate(history_id)
+
+    @app.post('/api/history/{history_id}/delete-duplicate')
+    def delete_duplicate(history_id: int):
+        """重複として移した録音のファイルを今すぐ削除する（以後は集約を取り消せない）。"""
+        return svc.delete_duplicate(history_id)
 
     @app.post('/api/history/merge')
     def merge_history(body: dict = Body(...)):

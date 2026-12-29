@@ -155,6 +155,7 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         """録音履歴（新しい順）。status: success / failed。失敗には理由（reason）がある。
         dedupe は内容による集約の記録: state が merged（重複として into の録音に集約し、ファイルを moved_to に移した）/
         duplicate（重複と判定したが移していない）/ kept（重複を集約して残した方。merged に集約した録音）/ restored（集約を取り消した）。
+        deleted_at があれば移したファイルは削除済み（deleted_by: user は利用者が今すぐ削除、quarantine_days は保存期間の経過）で、集約は取り消せない。
         evidence / comparisons に判定根拠（ber: 音声指紋のビット誤り率、match_ratio: 一致ブロック率、offset_seconds: ずれ）がある。
         evidence.method が manual なら利用者が録音履歴から手動で集約した。
         rerecord は再録音の可否（available、期限 deadline、予約済みなら pending）。再録音・手動の集約は Web UI の録音履歴で行う。

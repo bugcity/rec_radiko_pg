@@ -11,6 +11,8 @@
   同じなら先の録音。代表局の決め方（予約・おすすめ）と同じ順位を使う。
 - 集約（安全側）: 重複の方のファイルは削除せず quarantine_dir へ移す（action: report なら移さず記録だけ）。
   移したファイルは quarantine_days 後に削除する（0 なら削除しない）。それまでは取り消して元の場所に戻せる。
+  利用者は保存期間を待たずに今すぐ削除もできる（delete_now）。削除は期限による削除と同じで、履歴に削除した時刻と
+  削除のきっかけ（deleted_by: quarantine_days / user）を残す。削除した後は取り消せない。
 - 集約は直接比べた組だけで行う。残す方が新しい録音でなければ、新しい録音だけを集約する。
 - 履歴（history.dedupe）に、比べた相手と判定根拠（BER、一致ブロック率、ずれ、長さ、しきい値）、
   集約先、元の場所、移した先を残す。
@@ -244,7 +246,7 @@ class Deduper:
             if d.get('state') not in (MERGED, DUPLICATE):
                 raise ValueError('集約した録音ではない')
             if d.get('deleted_at'):
-                raise ValueError('移したファイルは保存期間を過ぎて削除済み')
+                raise ValueError(f'移したファイルは削除済み（{d["deleted_at"]}）。集約は取り消せない')
             if d.get('moved_to'):
                 src, dst = Path(d['moved_to']), Path(d['original_path'])
                 if not src.is_file():
@@ -264,6 +266,34 @@ class Deduper:
                 db.set_history_dedupe(keeper['id'], kd)
             return db.history_entry(history_id)
 
+    def _delete(self, h: dict, by: str) -> None:
+        """移した重複のファイルを削除し、履歴に削除したことを残す（以後は取り消せない）。"""
+        d = h['dedupe']
+        Path(d['moved_to']).unlink(missing_ok=True)
+        self.svc.db.set_history_dedupe(h['id'], {**d, 'deleted_at': self.svc.now_str(), 'deleted_by': by})
+
+    @staticmethod
+    def deletable(h: dict) -> str:
+        """移した重複のファイルを削除できない理由（できるなら空）。"""
+        d = h['dedupe']
+        if d.get('state') != MERGED or not d.get('moved_to'):
+            return '重複として移した録音ではない'
+        if d.get('deleted_at'):
+            return f'削除済み（{d["deleted_at"]}）'
+        return ''
+
+    def delete_now(self, history_id: int) -> dict:
+        """移した重複のファイルを保存期間を待たずに今すぐ削除する。"""
+        with self.svc.lock:
+            h = self.svc.db.history_entry(history_id)
+            if h is None:
+                raise LookupError(f'history {history_id}')
+            why = self.deletable(h)
+            if why:
+                raise ValueError(why)
+            self._delete(h, 'user')
+            return self.svc.db.history_entry(history_id)
+
     def purge(self) -> int:
         """quarantine_days を過ぎた、移した重複のファイルを削除する（履歴には削除したことを残す）。"""
         days = self.cfg.quarantine_days
@@ -273,11 +303,9 @@ class Deduper:
         n = 0
         with self.svc.lock:
             for h in self.svc.db.history_where("WHERE dedupe LIKE '%\"state\": \"merged\"%'"):
-                d = h['dedupe']
-                if d.get('state') != MERGED or d.get('deleted_at') or not d.get('moved_to') or d.get('at', '') >= before:
+                if self.deletable(h) or h['dedupe'].get('at', '') >= before:
                     continue
-                Path(d['moved_to']).unlink(missing_ok=True)
-                self.svc.db.set_history_dedupe(h['id'], {**d, 'deleted_at': self.svc.now_str()})
+                self._delete(h, 'quarantine_days')
                 n += 1
         return n
 

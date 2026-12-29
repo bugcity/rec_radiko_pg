@@ -1,0 +1,890 @@
+[
+{
+"id": "HBC",
+"name": "ＨＢＣラジオ",
+"ascii_name": "HBC RADIO",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP1"
+},
+{
+"id": "STV",
+"name": "ＳＴＶラジオ",
+"ascii_name": "STV RADIO",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP1"
+},
+{
+"id": "AIR-G",
+"name": "AIR-G'（FM北海道）",
+"ascii_name": "AIR-G'",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP1"
+},
+{
+"id": "NORTHWAVE",
+"name": "FM NORTH WAVE",
+"ascii_name": "FM NORTH WAVE",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP1"
+},
+{
+"id": "RAB",
+"name": "ＲＡＢ青森放送",
+"ascii_name": "RAB",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP2"
+},
+{
+"id": "AFB",
+"name": "エフエム青森",
+"ascii_name": "AFB",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP2"
+},
+{
+"id": "IBC",
+"name": "IBCラジオ",
+"ascii_name": "IBC RADIO",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP3"
+},
+{
+"id": "FMI",
+"name": "エフエム岩手",
+"ascii_name": "FMI",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP3"
+},
+{
+"id": "TBC",
+"name": "tbcラジオ",
+"ascii_name": "TBC RADIO",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP4"
+},
+{
+"id": "DATEFM",
+"name": "Date fm エフエム仙台",
+"ascii_name": "DATE FM",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP4"
+},
+{
+"id": "ABS",
+"name": "ABSラジオ",
+"ascii_name": "ABS",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP5"
+},
+{
+"id": "AFM",
+"name": "エフエム秋田",
+"ascii_name": "FM AKITA",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP5"
+},
+{
+"id": "YBC",
+"name": "YBC山形放送",
+"ascii_name": "YBC",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP6"
+},
+{
+"id": "RFM",
+"name": "Rhythm Station　エフエム山形",
+"ascii_name": "FM YAMAGATA",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP6"
+},
+{
+"id": "RFC",
+"name": "RFCラジオ福島",
+"ascii_name": "RADIO FUKUSHIMA",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP7"
+},
+{
+"id": "FMF",
+"name": "ふくしまFM",
+"ascii_name": "fmf",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP7"
+},
+{
+"id": "JOIK",
+"name": "NHK AM（札幌）",
+"ascii_name": "JOIK",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP1"
+},
+{
+"id": "JOHK",
+"name": "NHK AM（仙台）",
+"ascii_name": "JOHK",
+"region_id": "hokkaido-tohoku",
+"region_name": "北海道・東北",
+"area_id": "JP4"
+},
+{
+"id": "TBS",
+"name": "TBSラジオ",
+"ascii_name": "TBS RADIO",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "QRR",
+"name": "文化放送",
+"ascii_name": "JOQR BUNKA HOSO",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "LFR",
+"name": "ニッポン放送",
+"ascii_name": "JOLF NIPPON HOSO",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "INT",
+"name": "interfm",
+"ascii_name": "InterFM897",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "FMT",
+"name": "TOKYO FM",
+"ascii_name": "TOKYO FM",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "FMJ",
+"name": "J-WAVE",
+"ascii_name": "J-WAVE",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "JORF",
+"name": "ラジオ日本",
+"ascii_name": "RF RADIO NIPPON",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "BAYFM78",
+"name": "BAYFM78",
+"ascii_name": "bayfm78",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP12"
+},
+{
+"id": "NACK5",
+"name": "NACK5",
+"ascii_name": "NACK5",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP11"
+},
+{
+"id": "YFM",
+"name": "ＦＭヨコハマ",
+"ascii_name": "Fm yokohama 84.7",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP14"
+},
+{
+"id": "IBS",
+"name": "LuckyFM 茨城放送",
+"ascii_name": "IBS RADIO",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP8"
+},
+{
+"id": "CRT",
+"name": "CRT栃木放送",
+"ascii_name": "CRT",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP9"
+},
+{
+"id": "RADIOBERRY",
+"name": "RADIO BERRY",
+"ascii_name": "RadioBerry",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP9"
+},
+{
+"id": "FMGUNMA",
+"name": "FM GUNMA",
+"ascii_name": "FM GUNMA",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP10"
+},
+{
+"id": "JOAK",
+"name": "NHK AM（東京）",
+"ascii_name": "JOAK",
+"region_id": "kanto",
+"region_name": "関東",
+"area_id": "JP13"
+},
+{
+"id": "BSN",
+"name": "ＢＳＮラジオ",
+"ascii_name": "BSN RADIO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP15"
+},
+{
+"id": "FMNIIGATA",
+"name": "FM NIIGATA",
+"ascii_name": "FMNIIGATA",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP15"
+},
+{
+"id": "KNB",
+"name": "ＫＮＢラジオ",
+"ascii_name": "KNB RADIO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP16"
+},
+{
+"id": "FMTOYAMA",
+"name": "ＦＭとやま",
+"ascii_name": "FM TOYAMA",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP16"
+},
+{
+"id": "MRO",
+"name": "MROラジオ",
+"ascii_name": "MRO RADIO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP17"
+},
+{
+"id": "HELLOFIVE",
+"name": "エフエム石川",
+"ascii_name": "FM ISHIKAWA",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP17"
+},
+{
+"id": "FBC",
+"name": "FBCラジオ",
+"ascii_name": "FBC RADIO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP18"
+},
+{
+"id": "FMFUKUI",
+"name": "FM福井",
+"ascii_name": "FMFUKUI",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP18"
+},
+{
+"id": "YBS",
+"name": "ＹＢＳラジオ",
+"ascii_name": "YBS RADIO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP19"
+},
+{
+"id": "FM-FUJI",
+"name": "FM FUJI",
+"ascii_name": "FM-FUJI",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP19"
+},
+{
+"id": "SBC",
+"name": "SBCラジオ",
+"ascii_name": "SBCRADIO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP20"
+},
+{
+"id": "FMN",
+"name": "ＦＭ長野",
+"ascii_name": "FM NAGANO",
+"region_id": "hokuriku-koushinetsu",
+"region_name": "北陸・甲信越",
+"area_id": "JP20"
+},
+{
+"id": "CBC",
+"name": "CBCラジオ",
+"ascii_name": "CBC RADIO",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP23"
+},
+{
+"id": "TOKAIRADIO",
+"name": "TOKAI RADIO",
+"ascii_name": "TOKAIRADIO",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP23"
+},
+{
+"id": "GBS",
+"name": "ぎふチャン",
+"ascii_name": "GifuCHAN",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP21"
+},
+{
+"id": "ZIP-FM",
+"name": "ZIP-FM",
+"ascii_name": "ZIP-FM",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP23"
+},
+{
+"id": "FMAICHI",
+"name": "FM AICHI",
+"ascii_name": "ATFM",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP23"
+},
+{
+"id": "FMGIFU",
+"name": "ＦＭ ＧＩＦＵ",
+"ascii_name": "FM GIFU",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP21"
+},
+{
+"id": "SBS",
+"name": "SBSラジオ",
+"ascii_name": "SBS RADIO",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP22"
+},
+{
+"id": "K-MIX",
+"name": "K-MIX",
+"ascii_name": "K-MIX",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP22"
+},
+{
+"id": "FMMIE",
+"name": "レディオキューブ ＦＭ三重",
+"ascii_name": "FM MIE",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP24"
+},
+{
+"id": "JOCK",
+"name": "NHK AM（名古屋）",
+"ascii_name": "JOCK",
+"region_id": "chubu",
+"region_name": "中部",
+"area_id": "JP23"
+},
+{
+"id": "ABC",
+"name": "ABCラジオ",
+"ascii_name": "ABC RADIO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "MBS",
+"name": "MBSラジオ",
+"ascii_name": "MBS RADIO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "OBC",
+"name": "OBCラジオ大阪",
+"ascii_name": "OBC RADIO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "CCL",
+"name": "FM COCOLO",
+"ascii_name": "FM COCOLO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "802",
+"name": "FM802",
+"ascii_name": "FM802",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "FMO",
+"name": "FM大阪",
+"ascii_name": "FMO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "KISSFMKOBE",
+"name": "Kiss FM KOBE",
+"ascii_name": "Kiss FM KOBE",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP28"
+},
+{
+"id": "CRK",
+"name": "ラジオ関西",
+"ascii_name": "RADIO KANSAI",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP28"
+},
+{
+"id": "E-RADIO",
+"name": "e-radio FM滋賀",
+"ascii_name": "E-RADIO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP25"
+},
+{
+"id": "KBS",
+"name": "KBS京都ラジオ",
+"ascii_name": "KBS-KYOTO RADIO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP26"
+},
+{
+"id": "ALPHA-STATION",
+"name": "α-STATION FM KYOTO",
+"ascii_name": "ALPHA-STATION",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP26"
+},
+{
+"id": "WBS",
+"name": "wbs和歌山放送",
+"ascii_name": "WBS RADIO",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP30"
+},
+{
+"id": "JOBK",
+"name": "NHK AM（大阪）",
+"ascii_name": "JOBK",
+"region_id": "kinki",
+"region_name": "近畿",
+"area_id": "JP27"
+},
+{
+"id": "BSS",
+"name": "BSSラジオ",
+"ascii_name": "BSS RADIO",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP31"
+},
+{
+"id": "FM-SANIN",
+"name": "エフエム山陰",
+"ascii_name": "FMSANIN",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP32"
+},
+{
+"id": "RSK",
+"name": "ＲＳＫラジオ",
+"ascii_name": "RSK",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP33"
+},
+{
+"id": "FM-OKAYAMA",
+"name": "ＦＭ岡山",
+"ascii_name": "FM-OKAYAMA",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP33"
+},
+{
+"id": "RCC",
+"name": "RCCラジオ",
+"ascii_name": "RCC RADIO",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP34"
+},
+{
+"id": "HFM",
+"name": "広島FM",
+"ascii_name": "HIROSHIMA-FM",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP34"
+},
+{
+"id": "KRY",
+"name": "ＫＲＹ山口放送",
+"ascii_name": "KRY",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP35"
+},
+{
+"id": "FMY",
+"name": "エフエム山口",
+"ascii_name": "FMY",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP35"
+},
+{
+"id": "JRT",
+"name": "ＪＲＴ四国放送",
+"ascii_name": "JRT",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP36"
+},
+{
+"id": "FM807",
+"name": "FM徳島",
+"ascii_name": "FM807",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP36"
+},
+{
+"id": "RNC",
+"name": "RNC西日本放送",
+"ascii_name": "RNC",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP37"
+},
+{
+"id": "FMKAGAWA",
+"name": "エフエム香川",
+"ascii_name": "FM KAGAWA",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP37"
+},
+{
+"id": "RNB",
+"name": "RNB南海放送",
+"ascii_name": "RNB",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP38"
+},
+{
+"id": "JOEU-FM",
+"name": "FM愛媛",
+"ascii_name": "JOEU-FM",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP38"
+},
+{
+"id": "RKC",
+"name": "RKC高知放送",
+"ascii_name": "RKC",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP39"
+},
+{
+"id": "HI-SIX",
+"name": "エフエム高知",
+"ascii_name": "Hi-Six",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP39"
+},
+{
+"id": "JOFK",
+"name": "NHK AM（広島）",
+"ascii_name": "JOFK",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP34"
+},
+{
+"id": "JOZK",
+"name": "NHK AM（松山）",
+"ascii_name": "JOZK",
+"region_id": "chugoku-shikoku",
+"region_name": "中国・四国",
+"area_id": "JP38"
+},
+{
+"id": "RKB",
+"name": "RKBラジオ",
+"ascii_name": "RKB",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP40"
+},
+{
+"id": "KBC",
+"name": "KBCラジオ",
+"ascii_name": "KBC RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP40"
+},
+{
+"id": "LOVEFM",
+"name": "LOVE FM",
+"ascii_name": "LOVE FM",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP40"
+},
+{
+"id": "CROSSFM",
+"name": "CROSS FM",
+"ascii_name": "cross fm",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP40"
+},
+{
+"id": "FMFUKUOKA",
+"name": "FM FUKUOKA",
+"ascii_name": "FM FUKUOKA",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP40"
+},
+{
+"id": "FMS",
+"name": "エフエム佐賀",
+"ascii_name": "FMSAGA",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP41"
+},
+{
+"id": "NBC",
+"name": "NBCラジオ",
+"ascii_name": "NBC RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP42"
+},
+{
+"id": "FMNAGASAKI",
+"name": "FM長崎",
+"ascii_name": "FM NAGASAKI",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP42"
+},
+{
+"id": "RKK",
+"name": "RKKラジオ",
+"ascii_name": "RKK RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP43"
+},
+{
+"id": "FMK",
+"name": "FMKエフエム熊本",
+"ascii_name": "FMK",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP43"
+},
+{
+"id": "OBS",
+"name": "OBSラジオ",
+"ascii_name": "OBS RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP44"
+},
+{
+"id": "FM_OITA",
+"name": "エフエム大分",
+"ascii_name": "FM OITA",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP44"
+},
+{
+"id": "MRT",
+"name": "宮崎放送",
+"ascii_name": "MRT RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP45"
+},
+{
+"id": "JOYFM",
+"name": "エフエム宮崎",
+"ascii_name": "FMMIYAZAKI",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP45"
+},
+{
+"id": "MBC",
+"name": "ＭＢＣラジオ",
+"ascii_name": "MBC RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP46"
+},
+{
+"id": "MYUFM",
+"name": "μＦＭ",
+"ascii_name": "MYUFM",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP46"
+},
+{
+"id": "RBC",
+"name": "RBCiラジオ",
+"ascii_name": "RBCi RADIO",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP47"
+},
+{
+"id": "ROK",
+"name": "ラジオ沖縄",
+"ascii_name": "ROK",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP47"
+},
+{
+"id": "FM_OKINAWA",
+"name": "FM沖縄",
+"ascii_name": "FM_OKINAWA",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP47"
+},
+{
+"id": "JOLK",
+"name": "NHK AM（福岡）",
+"ascii_name": "JOLK",
+"region_id": "kyushu",
+"region_name": "九州・沖縄",
+"area_id": "JP40"
+},
+{
+"id": "RN1",
+"name": "ラジオNIKKEI第1",
+"ascii_name": "RADIONIKKEI",
+"region_id": "zenkoku",
+"region_name": "全国",
+"area_id": "JP13"
+},
+{
+"id": "RN2",
+"name": "ラジオNIKKEI第2",
+"ascii_name": "RADIONIKKEI2",
+"region_id": "zenkoku",
+"region_name": "全国",
+"area_id": "JP13"
+},
+{
+"id": "JOAK-FM",
+"name": "NHK FM（東京）",
+"ascii_name": "JOAK-FM",
+"region_id": "zenkoku",
+"region_name": "全国",
+"area_id": "JP13"
+},
+{
+"id": "OC2",
+"name": "radiko 耳の自習室",
+"ascii_name": "JISYUSHITSU",
+"region_id": "zenkoku",
+"region_name": "全国",
+"area_id": "JP13"
+},
+{
+"id": "OC1",
+"name": "radikoオリジナルチャンネル",
+"ascii_name": "RADIKO OC",
+"region_id": "zenkoku",
+"region_name": "全国",
+"area_id": "JP27"
+}
+]

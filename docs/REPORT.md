@@ -706,3 +706,39 @@
   - `uv run --group service pytest -q tests_service` → `221 passed in 31.95s`（追加 5 件）
   - 現行版: `uv run pytest -q test_radiko.py` → `44 passed in 0.21s`。現行版のファイルはブランチ起点 199bffc から差分なし（`git diff --stat 199bffc -- radiko rec_radiko_pg.py rec_radiko_pg.sh test_radiko.py config_loader gmail` が空）。
 - 残件: LXC 124 へ反映して実データで消えることの確認（特に BSN の出演者欄）。前方一致の条件は `docs/QUESTIONS.md` に記録。
+
+## 2026-12-30 追加要件: 局の指定を検索付き選択にする
+
+- 要望: 「ラジオ局を指定するコードが分からないから、入力時に検索できるようにしたい。」
+- やったこと:
+  - `radiko_service/web/stations.js` を追加（画面に依存しない純粋な関数。app.js より先に読み込み、Node のテストからも require する）。
+    - `filterStations(stations, query, exclude)`: 検索語を空白で区切り、すべての語が局名・ascii 名・局コード・地域（region_name）・都道府県（area_id JP1〜47 から引く）のどれかに含まれる局を返す。並びは 局コードの完全一致 → 局コードの前方一致 → 局名の前方一致 → その他（同順位は局一覧の順）。exclude の局は出さない。
+    - 表記揺れ: `normStation` で NFKC（全角英数→半角、半角カナ→全角）・小文字化し、空白と区切り記号（- ' ・ . 括弧 など）を除いて比べる（「ＴＢＳ」「obc」「airg」→ AIR-G、「ﾗｼﾞｵ」→ ＨＢＣラジオ）。
+  - `app.js` に共通の部品を2つ追加し、局の指定はすべてこれを使う（定義を1つにした）。
+    - `stationPicker`: 検索欄＋候補リスト（「局名（コード）」と「地域・都道府県」、件数）。クリックか ↑↓＋Enter で選ぶ。Esc で閉じる。局マスタは `/api/stations`（起動時に読む `STATIONS`）。
+    - `stationListEditor`: 並び順に意味のある局コードのリストの編集（番号付きで「局名（コード）」、↑↓・削除、追加は `stationPicker`）。局一覧にない局コードはそのまま残し「局一覧にない局」と表示する。
+- 置き換え範囲:
+  - 対象にした箇所:
+    1. 設定画面「お気に入り局」の追加（地域ごとのセレクト → 検索付き選択。お気に入りに入っている局は候補に出さない）。保存形式は従来どおり局コードのリスト（`PUT /api/settings/favorites`）。
+    2. ルール編集「優先局」（カンマ区切りの局コード手入力 → `stationListEditor`。上から順に優先、↑↓ で並べ替え）。保存形式は従来どおり `preferred_stations`（局コードのリスト）。
+    3. ルール条件の「局」の値（局コードの手入力 → 検索付き選択。選んだ局を「局名（コード）」で表示）。演算子が完全一致・部分一致・前方一致のとき。値は従来どおり局コードの文字列。局一覧にない既存の値（部分文字列など）はそのまま表示・保持し、選び直すまで変えない。元に戻す／やり直すの履歴にも乗る。
+  - 対象にしなかった箇所と理由:
+    - ルール条件の「局」で演算子が正規表現のとき: 値はパターン（例 `^(LFR|QRR)$`）で局1つの選択では表せないので文字入力のまま（placeholder を正規表現の例に変えた）。
+    - `station_priority`: service.yaml だけで設定し、画面に入力欄がない（置き換える入力箇所がない）。画面で編集できるようにするかは QUESTIONS に質問。
+    - 番組表の地域内の局セレクト: 地域を選んだあとの十数局から選ぶセレクトで、すでに「局名（コード）」表示。コードの手入力ではないので変えていない。番組表の局チップも同様。
+    - 「条件を JSON で編集」: 条件木を直接書く上級者向けの欄なので変えていない。
+    - MCP・skill: 文字の対話のインターフェースで画面の入力欄ではないので対象外。
+  - `docs/SERVICE.md` の「お気に入り局」の節に検索付き選択の説明を追加した。
+- テスト追加:
+  - `tests_service/station_search.test.js`（node:test、11件）: 局一覧は radiko の実データ（`tests_service/stations_full.json`、full.xml の 111 局を `parse_station_list` で読んだもの）。空の検索語は全局、局コード（完全一致が先頭、全角英字も）、局名（全角・半角カナ・大文字小文字・空白区切り）、区切り記号の有無、地域・都道府県（「兵庫」で CRK）、複数語の AND（「大阪 FM」で FMO/802、OBC は出ない）、局コードの前方一致が先、exclude、一致なし、表示（「ニッポン放送（LFR）」「関東・東京」）。
+  - `tests_service/test_station_search.py`（3件）: 上の Node テストを pytest から実行、`node --check`（app.js / stations.js）、index.html が stations.js を app.js より先に読む。
+- テスト結果:
+  - `node --test tests_service/station_search.test.js` → `# tests 11 / # pass 11 / # fail 0`
+  - `node --check radiko_service/web/app.js` / `node --check radiko_service/web/stations.js` → OK
+  - `uv run --group service pytest -q tests_service` → `224 passed in 33.02s`（追加 3 件）
+  - 現行版: `uv run pytest -q test_radiko.py` → `44 passed in 0.21s`。現行版のファイルはブランチ起点 199bffc から差分なし（`git diff --stat 199bffc -- radiko rec_radiko_pg.py rec_radiko_pg.sh test_radiko.py config_loader gmail` が空）。
+  - 実ブラウザ確認（手動、headless Chromium / Playwright、/tmp の一時スクリプト）: radiko の実局一覧（111 局、`/api/stations` が 111 件）で一時サービスを起動。favorites は `[LFR, TBS, XYZ]`（XYZ は局一覧にない局）、ルールは条件に 局=LFR（完全一致）・局 部分一致 FM・局 正規表現 `^(LFR|QRR)$`、優先局 `[QRR, ZZZ]`。
+    - 設定画面: 初期表示は「ニッポン放送（LFR）」「TBSラジオ（TBS）」「XYZ（XYZ）［局一覧にない局］」。検索欄にフォーカスすると候補 109 局（お気に入りの2局を除く）。「ｏｂｃ」→ 1局 OBCラジオ大阪（OBC）、「大阪」→ 8局、「kiss fm」→ Kiss FM KOBE、「airg」→ AIR-G'、「兵庫」→ 2局（Kiss FM KOBE・ラジオ関西）、「関東」→ 13局（お気に入りの2局を除く）、「なし局」→「一致する局はない」。Enter で OBC、「大阪 fm」から ↓＋Enter で FM802 を追加、XYZ を削除、OBC を ↑ で保存 → API `[LFR, OBC, TBS, 802]`、再読み込み後も同じ並び。
+    - ルール編集: 局=完全一致の条件は「ニッポン放送（LFR）」と検索欄、部分一致 FM は「FM［局一覧にない値］」と検索欄、正規表現は文字入力のまま。「文化」で選び直すと「文化放送（QRR）」になり JSON にも反映、「元に戻す」で LFR に戻った。番組名の条件を局に変えると「オールナイト［局一覧にない値］」（値は保持）。優先局は「文化放送（QRR）」「ZZZ（ZZZ）［局一覧にない局］」→ ニッポン放送を検索で追加・ZZZ 削除・↑ で `[LFR, QRR]` を保存。保存後の condition は元のまま（LFR / FM / 正規表現）で壊れていない。
+    - スマホ幅（390px）でも候補リストが検索欄の下に重なって出ることをスクリーンショットで確認。JS エラーなし。
+- 残件: ルール条件の「局」の部分一致・前方一致での文字入力の要否と、`station_priority` を画面で編集するかを `docs/QUESTIONS.md` に質問（どちらも現状のまま実装し、ほかは止めずに進めた）。

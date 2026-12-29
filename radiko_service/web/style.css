@@ -77,3 +77,14 @@ audio.player { width: 100%; max-width: 640px; }
 .label { display:inline-block; min-width:9em; color:#444; }
 .struck { text-decoration:line-through; }
 .deleted { color:var(--ng); }
+/* 局の検索付き選択: 検索欄の下に候補リストを重ねて出す */
+.station-picker { position:relative; display:inline-block; min-width:240px; flex:1 1 240px; max-width:420px; }
+.station-picker .station-q { width:100%; }
+.station-cands { position:absolute; left:0; right:0; top:100%; z-index:15; max-height:280px; overflow-y:auto; background:#fff; border:1px solid #ccc; border-radius:6px; box-shadow:0 4px 12px rgba(0,0,0,.12); }
+.station-cands .cand { display:flex; justify-content:space-between; gap:8px; padding:6px 8px; cursor:pointer; border-top:1px solid var(--line); }
+.station-cands .cand:hover, .station-cands .cand.cur { background:#e3f2fd; }
+.station-cands .cand-count { padding:4px 8px; }
+.station-value { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; flex:1 1 260px; }
+.station-chosen { font-weight:600; }
+.grid2 .field { display:flex; flex-direction:column; gap:4px; font-size:13px; color:#444; grid-column:1 / -1; }
+.station-list .fav { font-size:15px; color:var(--fg); }

@@ -74,6 +74,71 @@ function bundledInto(b) {
   return b ? h('div', { class: 'muted' }, badge('bundled', '束ねて録音'), ` ${when(b.start, b.end)} ${stationName(b.station)} ${b.title} の録音にまとめた`) : null;
 }
 function stationName(id) { const s = (STATIONS || []).find((x) => x.id === id); return s ? s.name : id; }
+
+// 局の検索付き選択。検索欄（局名・局コード・地域・都道府県。全角半角・大文字小文字は区別しない。絞り込みは stations.js）と
+// 候補リストからクリック（または ↑↓ と Enter）で選ぶ。選ぶと onPick(局コード) を呼び、検索欄を空に戻す。
+// exclude() が返す局コードは候補に出さない（すでに選んだ局など）。
+function stationPicker({ onPick, exclude = () => [], placeholder = '局を検索（局名・コード・地域）' }) {
+  const input = h('input', { type: 'search', class: 'station-q', placeholder, autocomplete: 'off', 'aria-label': placeholder });
+  const list = h('div', { class: 'station-cands hidden', role: 'listbox' });
+  let cands = [];
+  let cur = -1;
+  const pick = (st) => { input.value = ''; close(); onPick(st.id); };
+  const mark = () => [...list.querySelectorAll('.cand')].forEach((el, i) => {
+    el.classList.toggle('cur', i === cur);
+    if (i === cur) el.scrollIntoView({ block: 'nearest' });
+  });
+  const draw = () => {
+    cands = filterStations(STATIONS || [], input.value, exclude());
+    cur = input.value.trim() && cands.length ? 0 : -1;
+    fill(list, h('div', { class: 'muted cand-count' }, cands.length ? `${cands.length} 局` : '一致する局はない'),
+      cands.map((st) => h('div', { class: 'cand', role: 'option', onmousedown: (e) => { e.preventDefault(); pick(st); } },
+        h('span', {}, stationLabel(st)), h('span', { class: 'muted' }, stationPlace(st)))));
+    list.classList.remove('hidden');
+    mark();
+  };
+  const close = () => { list.classList.add('hidden'); cur = -1; };
+  input.addEventListener('input', draw);
+  input.addEventListener('focus', draw);
+  input.addEventListener('blur', close);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (list.classList.contains('hidden')) draw();
+      if (!cands.length) return;
+      cur = (cur + (e.key === 'ArrowDown' ? 1 : -1) + cands.length) % cands.length;
+      mark();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (cur >= 0 && cands[cur]) pick(cands[cur]);
+    } else if (e.key === 'Escape') { input.value = ''; close(); }
+  });
+  return h('div', { class: 'station-picker' }, input, list);
+}
+
+// 局コードのリストを編集する（並び順に意味がある: お気に入りは番組表の列の順、優先局は優先の順）。
+// 今の局を番号付きで「局名（コード）」と並べ、↑↓ で並べ替え・削除。追加は検索付き選択で選んで末尾に足す。
+// list はその場で書き換え、変わるたびに onChange() を呼ぶ。局一覧にない局コードもそのまま残して表示する。
+function stationListEditor(list, onChange, emptyText) {
+  const items = h('div', {});
+  const changed = () => { draw(); onChange(); };
+  const move = (i, j) => { [list[i], list[j]] = [list[j], list[i]]; changed(); };
+  const known = () => new Set((STATIONS || []).map((s) => s.id));
+  const draw = () => {
+    const k = known();
+    fill(items, list.length ? list.map((id, i) => h('div', { class: 'row fav' },
+      h('span', { class: 'muted' }, `${i + 1}.`), h('span', {}, `${stationName(id)}（${id}）`),
+      k.has(id) ? null : badge('warn', '局一覧にない局'),
+      h('button', { type: 'button', title: '上へ', disabled: i === 0, onclick: () => move(i - 1, i) }, '↑'),
+      h('button', { type: 'button', title: '下へ', disabled: i === list.length - 1, onclick: () => move(i, i + 1) }, '↓'),
+      h('button', { type: 'button', class: 'danger', onclick: () => { list.splice(i, 1); changed(); } }, '削除')))
+      : h('div', { class: 'muted' }, emptyText));
+  };
+  draw();
+  const picker = stationPicker({ placeholder: '追加する局を検索（局名・コード・地域）', exclude: () => list,
+    onPick: (id) => { if (!list.includes(id)) { list.push(id); changed(); } } });
+  return h('div', { class: 'station-list' }, items, picker);
+}
 function badge(cls, text) { return h('span', { class: 'badge ' + cls }, text || cls); }
 const STATE_JA = { scheduled: '予約中', recording: '録音中', done: '録音済み', failed: '失敗', cancelled: '取消' };
 function params() { const q = location.hash.split('?')[1] || ''; return Object.fromEntries(new URLSearchParams(q)); }
@@ -282,6 +347,16 @@ function treeEditor(getRoot, setRoot, onChange) {
     });
     return el;
   }
+  // 局の条件の値（正規表現以外）は局コード1つ。検索付き選択で選び、選んだ局を「局名（コード）」で出す。
+  // 局一覧にない値（以前に手で入れた部分文字列など）はそのまま表示して残し、選び直すまで変えない。
+  function stationValue(node) {
+    const known = (STATIONS || []).some((s) => s.id === node.value);
+    return h('span', { class: 'station-value' },
+      node.value ? h('span', { class: 'station-chosen' }, known ? `${stationName(node.value)}（${node.value}）` : node.value, known ? null : badge('warn', '局一覧にない値'))
+        : h('span', { class: 'muted' }, '局を選ぶ'),
+      stationPicker({ placeholder: node.value ? '局を変える（局名・コード・地域で検索）' : '局を検索（局名・コード・地域）',
+        onPick: (id) => edit(() => { node.value = id; }) }));
+  }
   const delBtn = (label, title, replace) => (replace.removable
     ? h('button', { class: 'danger del', title, onclick: () => edit(() => replace(null)) }, label) : null);
   function nodeEl(node, replace) {
@@ -314,7 +389,8 @@ function treeEditor(getRoot, setRoot, onChange) {
     }
     const val = node.field === 'weekday'
       ? h('select', { onchange: (e) => edit(() => { node.value = e.target.value; }) }, h('option', { value: '' }, '曜日'), META.weekdays.map((w) => h('option', { value: w, selected: node.value === w }, w)))
-      : typing(h('input', { value: node.value, placeholder: node.field === 'station' ? '局コード (例: LFR)' : '値' }), (v) => { node.value = v; });
+      : node.field === 'station' && node.op !== 'regex' ? stationValue(node)
+        : typing(h('input', { value: node.value, placeholder: node.field === 'station' ? '正規表現 (例: ^(LFR|QRR)$)' : '値' }), (v) => { node.value = v; });
     return h('div', { class: 'cond leaf' },
       h('select', { onchange: (e) => edit(() => { node.field = e.target.value; }) }, META.fields.map((f) => h('option', { value: f, selected: node.field === f }, FIELD_JA[f]))),
       h('select', { onchange: (e) => edit(() => { node.op = e.target.value; }) }, META.ops.map((o) => h('option', { value: o, selected: node.op === o }, OP_JA[o]))),
@@ -347,6 +423,7 @@ async function viewRuleEdit(id, $view) {
   else if (q.station) rule = await api('/api/rules/propose', { method: 'POST', body: { station: q.station, start: q.start, end: q.end } });
   else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, bundle_overlaps: false, enabled: true, active_from: stamp(dt(META.now)) };
   delete rule.id; delete rule.created_at; delete rule.updated_at;
+  rule.preferred_stations = rule.preferred_stations || [];
 
   // dry-run の欄は「最後に変えたルール」の dry-run の状態（実行中 / 結果 / エラー）を出す。
   // 画面を開いた時点のルールも変更の1つとして同じく dry-run する。結果が届くまでは実行中と出し、
@@ -450,7 +527,8 @@ async function viewRuleEdit(id, $view) {
         h('h3', {}, '詳細'),
         h('div', { class: 'grid2' },
           inp('連結キー (series_key)', () => rule.series_key, (v) => { rule.series_key = v; }, { placeholder: '空なら番組名から' }),
-          inp('優先局（同じ放送回が複数局にあるとき、カンマ区切り）', () => rule.preferred_stations.join(','), (v) => { rule.preferred_stations = v.split(',').map((s) => s.trim()).filter(Boolean); }),
+          h('div', { class: 'field' }, '優先局（同じ放送回が複数局にあるとき、上から順に優先）',
+            stationListEditor(rule.preferred_stations, changed, '優先局なし（設定の station_priority の順）')),
           inp('優先度（複数ルールが一致したとき大きい方を採用）', () => rule.priority, (v) => { rule.priority = parseInt(v || '0', 10) || 0; }, { type: 'number' }),
           check(h('input', { type: 'checkbox', checked: rule.enabled, onchange: (e) => { rule.enabled = e.target.checked; changed(); } }), '有効'),
           check(h('input', { type: 'checkbox', checked: !!rule.bundle_overlaps, onchange: (e) => { rule.bundle_overlaps = e.target.checked; changed(); } }),
@@ -774,31 +852,12 @@ async function viewSettings($view) {
 
 // お気に入り局（番組表の既定表示の局）。全局リストから追加・削除し、↑↓で並べ替えて保存する（並び順が番組表の列の順）
 function favoritesCard(fav) {
-  let list = [...fav.favorites];
-  const known = new Set(STATIONS.map((s) => s.id));
-  const items = h('div', {});
-  const picker = h('select', {});
-  const add = h('button', {}, '追加');
+  const list = [...fav.favorites];
   const save = h('button', { class: 'primary' }, '保存');
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-  const draw = () => {
-    fill(items, list.length ? list.map((id, i) => h('div', { class: 'row fav' },
-      h('span', { class: 'muted' }, `${i + 1}.`), h('span', {}, `${stationName(id)}（${id}）`),
-      known.has(id) ? null : badge('warn', '局一覧にない局'),
-      h('button', { title: '上へ', disabled: i === 0, onclick: () => { [list[i - 1], list[i]] = [list[i], list[i - 1]]; draw(); } }, '↑'),
-      h('button', { title: '下へ', disabled: i === list.length - 1, onclick: () => { [list[i], list[i + 1]] = [list[i + 1], list[i]]; draw(); } }, '↓'),
-      h('button', { class: 'danger', onclick: () => { list = list.filter((x) => x !== id); draw(); } }, '削除')))
-      : h('div', { class: 'muted' }, 'お気に入りなし（番組表は局一覧の最初の局を表示する）'));
-    // 全局リスト（地域ごと）。お気に入りに入っている局は出さない
-    const regions = [...new Set(STATIONS.map((s) => s.region_name))];
-    fill(picker, h('option', { value: '' }, '追加する局を選ぶ（全局）'),
-      regions.map((r) => h('optgroup', { label: r }, STATIONS.filter((s) => s.region_name === r && !list.includes(s.id))
-        .map((s) => h('option', { value: s.id }, `${s.name}（${s.id}）`)))));
-    add.disabled = true;
-    save.disabled = same(list, fav.favorites);
-  };
-  picker.onchange = () => { add.disabled = !picker.value; };
-  add.onclick = () => { if (picker.value && !list.includes(picker.value)) { list.push(picker.value); draw(); } };
+  const sync = () => { save.disabled = same(list, fav.favorites); };
+  const editor = stationListEditor(list, sync, 'お気に入りなし（番組表は局一覧の最初の局を表示する）');
+  sync();
   save.onclick = busy(save, async () => { await api('/api/settings/favorites', { method: 'PUT', body: { favorites: list } }); toast('保存した'); render(); });
   const reset = h('button', { class: 'danger' }, 'service.yaml の値に戻す');
   reset.disabled = !fav.saved;
@@ -806,11 +865,9 @@ function favoritesCard(fav) {
     if (!confirm(`お気に入り局を service.yaml の値（${fav.defaults.join(', ') || 'なし'}）に戻す`)) return;
     await api('/api/settings/favorites', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
   });
-  draw();
   return h('div', { class: 'card', id: 'favorites' }, h('h3', {}, 'お気に入り局'),
     h('p', { class: 'muted' }, '番組表で最初に表示する局。並び順が番組表の列の順になる。'),
-    items,
-    h('div', { class: 'row' }, picker, add),
+    editor,
     h('div', { class: 'row' }, save, reset),
     h('p', { class: 'muted' }, (fav.saved ? 'サービスに保存した値を使っている（再起動後も保持する）。' : 'service.yaml の値（favorites）を使っている。') +
       `service.yaml の値: ${fav.defaults.join(', ') || 'なし'}`));

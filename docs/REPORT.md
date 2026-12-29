@@ -4,6 +4,29 @@
 
 形式:
 
+## 2026-12-29 実運用の修正依頼（メール通知の設定画面）
+
+- やったこと:
+  - Web UI に「設定」タブ（`#/settings`）を追加した。通知方法（なし / メール / Slack）、通知のオン・オフ（録音成功時 / 失敗時）、メールの SMTP サーバー・ポート・送信元・宛先（カンマ区切りで複数可）を設定できる。ボタンは「保存」「テスト送信」「service.yaml の値に戻す」。
+  - 設定の定義（`notifier.py`）: 通知設定は「service.yaml の notify（初期値）」の上に「画面で保存した設定」を重ねたもの、の1つの定義にした。画面から変えられる項目は `EDITABLE` に列挙したものだけで、保存・検査・表示はすべてこの定義を通る。
+    - 保存先はサービスの DB の `meta`（キー `setting:notify`）。再起動時に読み込み、service.yaml の値に重ねる。保存した設定が不正（手で壊した等）なら、ログに残して service.yaml の値で動く。
+    - 「service.yaml の値に戻す」は保存した設定を消す（以後は service.yaml を変えればそれが効く）。
+    - 実際に使う設定（`cfg.notify`、Notifier が参照しているもの）はその場で置き換えるので、保存はすぐ効く。
+  - 秘密情報（SMTP パスワード、Slack の webhook URL）は画面・API に値を返さず、「設定済み / 未設定」だけを返す。画面・API からは設定できない（送ると 400）。保存した設定にも入らない。設定は従来どおり service.yaml か環境変数（SMTP_PASSWORD / SLACK_WEBHOOK_URL）。
+  - 通知のオン・オフ: `notify.on_failure`（既定 true）を追加した。通知の出来事は「成功（録音完了）」と「失敗（録音失敗・番組表の取得エラー）」の2種類にし、core はすべて `_notify(出来事, ...)` を通して on_success / on_failure を見る。既定値は従来の動作（成功は通知しない、失敗は常に通知）と同じ。
+  - テスト送信は入力中の内容で送る（保存しない）。送れなかった理由（SMTP 認証の失敗など）を画面に出す。
+  - 検査: method、true/false、ポート 1〜65535、送信元・宛先がメールアドレスの形か、メール通知なら SMTP サーバー・送信元・宛先が必要、未知の項目。不正なら 400 で、保存も反映もしない。
+  - API: `GET / PUT / DELETE /api/settings/notify`、`POST /api/settings/notify/test`。PUT は一部の項目だけでもよい。
+  - `service.sample.yaml` に on_failure と、画面の設定が優先されること、宛先の複数指定を書いた。
+- テスト結果:
+  - `uv run pytest -q tests_service` → `187 passed in 26.60s`（追加 `tests_service/test_settings.py` 19 件: service.yaml が初期値、秘密情報を返さない・設定できない・保存しない、保存が再起動後も保持される、戻す、不正値を保存しない、オン・オフが録音成功・失敗・番組表の取得エラーの通知に効く、テスト送信が保存しない・失敗理由を返す、壊れた保存設定は service.yaml にフォールバック、複数宛先への送信）
+  - 現行版: `uv run pytest -q test_radiko.py` → `44 passed in 0.20s`
+  - `node --check radiko_service/web/app.js` → OK
+  - 実ブラウザ確認（手動、headless Chromium / Playwright、一時ディレクトリの service.yaml と DB で uvicorn を起動）: 設定画面の初期値が service.yaml の値（メール、成功オフ、失敗オン、宛先 me@example.com）。ページの HTML に SMTP パスワード・webhook URL の値は含まれず、パスワード行は「設定済み / 画面には表示しない…」。成功オン・失敗オフ・宛先2件にしてテスト送信 → 入力中の宛先で送られ、保存はされない。保存 → DB に保存。サービスを起動し直して画面を開くと保存した値が表示され、service.yaml の値も併記される。Slack を選ぶとメールの欄が隠れ Webhook URL の設定状態が出る。「service.yaml の値に戻す」で保存が消え初期値に戻る。JS エラーなし。
+  - 実際の SMTP サーバーへの送信は行っていない（SMTP はテストで差し替えて、宛先の分割とログインを確認）。
+  - 現行版のファイルは変更していない。
+- 残件: なし。
+
 ## 2026-12-29 実運用の修正依頼（録音履歴から録音を再生する）
 
 - やったこと:

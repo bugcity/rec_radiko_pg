@@ -34,7 +34,8 @@ class SlackConfig:
 @dataclass
 class NotifyConfig:
     method: str = 'none'          # none | email | slack
-    on_success: bool = False
+    on_success: bool = False      # 録音成功を通知するか
+    on_failure: bool = True       # 録音失敗・番組表の取得エラーを通知するか
     email: EmailConfig = field(default_factory=EmailConfig)
     slack: SlackConfig = field(default_factory=SlackConfig)
 

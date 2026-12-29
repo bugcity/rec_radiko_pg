@@ -242,6 +242,27 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         fetch_thread['t'].start()
         return {'started': True}
 
+    # ---- 設定 ----
+    @app.get('/api/settings/notify')
+    def notify_settings():
+        """通知設定。秘密情報（SMTP パスワード等）は値を返さず、設定済みかどうかだけを返す。"""
+        return svc.notify_settings()
+
+    @app.put('/api/settings/notify')
+    def update_notify_settings(body: dict = Body(...)):
+        """通知設定を保存する（一部の項目だけでもよい）。service.yaml の値より優先し、再起動後も保持する。"""
+        return svc.update_notify_settings(body)
+
+    @app.delete('/api/settings/notify')
+    def reset_notify_settings():
+        """保存した通知設定を消して service.yaml の値に戻す。"""
+        return svc.reset_notify_settings()
+
+    @app.post('/api/settings/notify/test')
+    def test_notify(body: dict | None = Body(None)):
+        """テスト通知を送る。body に設定を渡すと保存せずにその設定で送る。"""
+        return svc.test_notify(body)
+
     # ---- Web UI ----
     if WEB_DIR.exists():
         app.mount('/static', StaticFiles(directory=WEB_DIR), name='static')

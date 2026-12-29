@@ -386,6 +386,19 @@ class Database:
                       " AND rule_id IS NOT NULL GROUP BY rule_id")
         return {r['rule_id']: r['t'] for r in rows}
 
+    # ---- 画面から変える設定（meta に JSON で保存） ----
+    def setting(self, key: str):
+        rows = self.q('SELECT value FROM meta WHERE key = ?', ('setting:' + key,))
+        return json.loads(rows[0]['value']) if rows else None
+
+    def set_setting(self, key: str, value) -> None:
+        with self.tx() as c:
+            if value is None:
+                c.execute('DELETE FROM meta WHERE key = ?', ('setting:' + key,))
+            else:
+                c.execute('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                          ('setting:' + key, json.dumps(value, ensure_ascii=False)))
+
     # ---- health ----
     def set_health(self, key: str, value) -> None:
         with self.tx() as c:

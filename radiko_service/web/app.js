@@ -662,6 +662,68 @@ async function viewStatus($view) {
 // - 画面を移ったとき（タブ・URL の変更）は、データを待たずにすぐ新しいページ（読み込み中）に切り替える
 // - 同じ画面の再描画（操作の後）は、描き終わるまで今の表示を残す（ちらつかせない）
 // 追い越された描画は表示に付いていないページに描くだけなので、新しい画面を上書きしない。
+// ---------- 設定 ----------
+const METHOD_JA = { none: 'なし', email: 'メール', slack: 'Slack' };
+async function viewSettings($view) {
+  const s = await api('/api/settings/notify');
+  const cur = s.settings;
+  const method = h('select', {}, Object.entries(METHOD_JA).map(([k, v]) => h('option', { value: k, selected: cur.method === k }, v)));
+  const onSuccess = h('input', { type: 'checkbox', checked: cur.on_success });
+  const onFailure = h('input', { type: 'checkbox', checked: cur.on_failure });
+  const field = (name, attrs) => h('input', { name, value: cur.email[name], ...attrs });
+  const host = field('smtp_host', { size: 24 });
+  const port = field('smtp_port', { type: 'number', min: 1, max: 65535, style: 'width:7em' });
+  const sender = field('sender', { type: 'email', size: 30, placeholder: 'you@example.com' });
+  const receiver = field('receiver', { size: 40, placeholder: 'a@example.com, b@example.com' });
+  const form = () => ({
+    method: method.value, on_success: onSuccess.checked, on_failure: onFailure.checked,
+    email: { smtp_host: host.value, smtp_port: port.value, sender: sender.value, receiver: receiver.value },
+  });
+  // 秘密情報は値を受け取らない。設定済みかどうかだけを表示する
+  const secret = (key, label, env) => h('div', { class: 'row' }, h('span', { class: 'label' }, label),
+    s.secrets[key] ? badge('ok', '設定済み') : badge('warn', '未設定'),
+    h('span', { class: 'muted' }, `画面には表示しない。service.yaml か環境変数 ${env} で設定する`));
+  const emailBox = h('div', {},
+    h('div', { class: 'row' }, h('span', { class: 'label' }, 'SMTP サーバー'), host, h('span', { class: 'muted' }, 'ポート'), port),
+    h('div', { class: 'row' }, h('span', { class: 'label' }, '送信元'), sender, h('span', { class: 'muted' }, 'SMTP のログインにも使う')),
+    h('div', { class: 'row' }, h('span', { class: 'label' }, '宛先'), receiver, h('span', { class: 'muted' }, 'カンマ区切りで複数可')),
+    secret('email.password', 'SMTP パスワード', 'SMTP_PASSWORD'));
+  const slackBox = h('div', {}, secret('slack.webhook_url', 'Webhook URL', 'SLACK_WEBHOOK_URL'));
+  const sync = () => {
+    emailBox.hidden = method.value !== 'email';
+    slackBox.hidden = method.value !== 'slack';
+    onSuccess.disabled = onFailure.disabled = method.value === 'none';
+  };
+  method.onchange = sync;
+  sync();
+  const save = h('button', { class: 'primary' }, '保存');
+  save.onclick = busy(save, async () => { await api('/api/settings/notify', { method: 'PUT', body: form() }); toast('保存した'); render(); });
+  const test = h('button', {}, 'テスト送信');
+  test.onclick = busy(test, async () => {
+    const r = await api('/api/settings/notify/test', { method: 'POST', body: form() });
+    toast(r.ok ? 'テスト通知を送った' : 'テスト通知を送れなかった: ' + r.error);
+  });
+  const reset = h('button', { class: 'danger' }, 'service.yaml の値に戻す');
+  reset.disabled = !s.saved;
+  reset.onclick = busy(reset, async () => {
+    if (!confirm('画面で保存した通知設定を消し、service.yaml の値に戻す')) return;
+    await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
+  });
+  const d = s.defaults;
+  fill($view, h('h2', {}, '設定'),
+    h('div', { class: 'card' }, h('h3', {}, '通知'),
+      h('div', { class: 'row' }, h('span', { class: 'label' }, '通知方法'), method),
+      h('div', { class: 'row' }, h('span', { class: 'label' }, '通知する'),
+        h('label', {}, onSuccess, ' 録音成功時'), h('label', {}, onFailure, ' 失敗時（録音失敗・番組表の取得エラー）')),
+      emailBox, slackBox,
+      h('div', { class: 'row' }, save, test, reset),
+      h('p', { class: 'muted' }, s.saved ? '画面で保存した設定で動いている（サービスに保存し、再起動後も保持する）。'
+        : 'service.yaml の値で動いている。保存すると以後はこの画面の設定が優先される。'),
+      h('p', { class: 'muted' }, 'テスト送信は入力中の内容で送る（保存はしない）。'),
+      s.saved ? h('p', { class: 'muted' }, `service.yaml の値: ${METHOD_JA[d.method] || d.method}、成功時 ${d.on_success ? 'オン' : 'オフ'}、失敗時 ${d.on_failure ? 'オン' : 'オフ'}` +
+        (d.email.receiver ? `、宛先 ${d.email.receiver}` : '')) : null));
+}
+
 let renderSeq = 0;
 function loadingPage(path) {
   const tab = [...document.querySelectorAll('#nav a')].find((a) => path.startsWith(a.getAttribute('href').slice(1)));
@@ -677,7 +739,7 @@ async function render(navigated = false) {
     META = await api('/api/meta');
     if (!STATIONS) STATIONS = await api('/api/stations');
     const m = path.match(/^\/rules\/(\w+)/);
-    const views = { '/guide': viewGuide, '/search': viewSearch, '/upcoming': viewUpcoming, '/rules': viewRules, '/recommend': viewRecommend, '/history': viewHistory, '/status': viewStatus };
+    const views = { '/guide': viewGuide, '/search': viewSearch, '/upcoming': viewUpcoming, '/rules': viewRules, '/recommend': viewRecommend, '/history': viewHistory, '/status': viewStatus, '/settings': viewSettings };
     if (m) await viewRuleEdit(m[1], page);
     else await (views[path] || viewGuide)(page);
   } catch (e) {

@@ -64,15 +64,19 @@ dedupe:
   quarantine_dir: ./service_data/duplicates
   quarantine_days: 30      # 0 なら削除しない
 
+# 通知。ここの値は初期値で、Web UI の「設定」画面で変えて保存した項目はそちらが優先される
+# （サービスの DB に保存し、再起動後も保持する。「service.yaml の値に戻す」で保存を消せる）。
+# 秘密情報（email.password / slack.webhook_url）は画面に表示せず、ここか環境変数でだけ設定する。
 notify:
   method: none             # none / email / slack
-  on_success: false        # 録音成功も通知するか（失敗は常に通知）
+  on_success: false        # 録音成功を通知するか
+  on_failure: true         # 録音失敗・番組表の取得エラーを通知するか
   email:
     smtp_host: smtp.gmail.com
     smtp_port: 587
     sender:
     password:
-    receiver:
+    receiver:              # カンマ区切りで複数可
   slack:
     webhook_url:
 

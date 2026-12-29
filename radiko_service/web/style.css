@@ -74,3 +74,4 @@ td, th { border-bottom:1px solid var(--line); padding:6px; text-align:left; font
 .cond:has(> .del:hover), .cond:has(> .cond-head > .del:hover) { outline:2px solid var(--ng); outline-offset:1px; background:#ffebee; }
 .tree-tools { margin:0 0 4px; }
 audio.player { width: 100%; max-width: 640px; }
+.label { display:inline-block; min-width:9em; color:#444; }

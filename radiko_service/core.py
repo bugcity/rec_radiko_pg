@@ -1,6 +1,7 @@
 """コアサービス。Web UI と MCP はこのクラスを HTTP API 経由で使う。"""
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import threading
@@ -17,7 +18,8 @@ from .config import Config
 from .db import Database
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_CANCELLED, RES_DONE, RES_FAILED,
                      RES_OPEN_STATES, RES_RECORDING, RES_SCHEDULED, TIME_FMT, parse_time, strip_html)
-from .notifier import Notifier
+from . import notifier as notify_mod
+from .notifier import FAILURE, SUCCESS, Notifier
 from .programs import ProgramStore
 from .radiko_api import RadikoClient
 from .text import series_key as make_series_key, title_key as make_title_key
@@ -44,6 +46,9 @@ class Service:
         self.cfg = cfg
         self.db = db
         self.notifier = notifier or Notifier(cfg.notify)
+        # 通知設定の初期値（service.yaml）。画面で保存した設定はこの上に重ねて cfg.notify に入れる
+        self.notify_base = copy.deepcopy(cfg.notify)
+        self._load_notify_settings()
         # 番組表（取得・保持・キャッシュ）はこのレイヤーに任せる。番組表はすべてここから読む
         self.store = ProgramStore(cfg, db, client)
         tz = ZoneInfo(cfg.timezone)
@@ -92,7 +97,7 @@ class Service:
         cur = sorted(errors)
         if cur and cur != prev:
             body = '\n'.join(f'[{st}] {msg}' for st, msg in sorted(errors.items()))
-            self.notifier.send('番組表の取得エラー', body)
+            self._notify(FAILURE, '番組表の取得エラー', body)
         if cur != prev:
             self.db.set_health('fetch_error_notified', cur)
 
@@ -808,8 +813,7 @@ class Service:
                 self.db.save_reservation(p, self.now_str())
             h = self._history(job, 'success', filepath=str(path))
             h['id'] = self.db.add_history(h)
-        if self.cfg.notify.on_success:
-            self.notifier.send(f'録音完了: {h["title"]}', self._describe(h))
+        self._notify(SUCCESS, f'録音完了: {h["title"]}', self._describe(h))
         return h
 
     def _attempt_failed(self, job: dict, reason: str) -> dict:
@@ -833,8 +837,69 @@ class Service:
                 self.db.save_reservation(p, self.now_str())
             h = self._history(job, 'failed', reason=reason)
             self.db.add_history(h)
-        self.notifier.send(f'録音失敗: {h["title"]}', self._describe(h))
+        self._notify(FAILURE, f'録音失敗: {h["title"]}', self._describe(h))
         return h
+
+    # ---- 通知 ----
+    def _notify(self, event: str, subject: str, body: str) -> None:
+        if notify_mod.wants(self.cfg.notify, event):
+            self.notifier.send(subject, body)
+
+    def _load_notify_settings(self) -> None:
+        saved = self.db.setting('notify')
+        if not saved:
+            return
+        try:
+            notify_mod.assign(self.cfg.notify, notify_mod.merged(self.notify_base, saved))
+        except ValueError as e:
+            logger.error(f'保存した通知設定を使えないので service.yaml の値で動く: {e}')
+
+    def notify_settings(self) -> dict:
+        """通知設定（秘密情報は設定済みかどうかだけ）。defaults は service.yaml の値。"""
+        saved = self.db.setting('notify')
+        return {
+            'settings': notify_mod.editable(self.cfg.notify),
+            'defaults': notify_mod.editable(self.notify_base),
+            'saved': bool(saved),
+            'secrets': notify_mod.secrets_set(self.cfg.notify),
+        }
+
+    def _notify_candidate(self, data: dict) -> tuple[dict, object]:
+        """今の設定に data を重ねた、保存する内容と設定。"""
+        try:
+            change = notify_mod.normalize(data)
+            current = notify_mod.editable(self.cfg.notify)
+            new = {**current, **{k: v for k, v in change.items() if k != 'email'},
+                   'email': {**current['email'], **change.get('email', {})}}
+            return new, notify_mod.merged(self.notify_base, new)
+        except ValueError as e:
+            raise Invalid(str(e)) from e
+
+    def update_notify_settings(self, data: dict) -> dict:
+        """通知設定を変えて保存する（一部の項目だけでもよい）。再起動後も保持する。"""
+        new, cfg = self._notify_candidate(data)
+        with self.lock:
+            self.db.set_setting('notify', new)
+            notify_mod.assign(self.cfg.notify, cfg)
+        return self.notify_settings()
+
+    def reset_notify_settings(self) -> dict:
+        """保存した通知設定を消して service.yaml の値に戻す。"""
+        with self.lock:
+            self.db.set_setting('notify', None)
+            notify_mod.assign(self.cfg.notify, self.notify_base)
+        return self.notify_settings()
+
+    def test_notify(self, data: dict | None = None) -> dict:
+        """テスト通知を送る。data を渡すと保存せずにその設定で送る。"""
+        _, cfg = self._notify_candidate(data or {})
+        if cfg.method == 'none':
+            raise Invalid('通知方法が「なし」なので送らない')
+        try:
+            self.notifier.deliver('テスト通知', f'rec_radiko_pg からのテスト通知（{self.now_str()}）', cfg)
+        except Exception as e:  # noqa: BLE001
+            return {'ok': False, 'error': str(e)}
+        return {'ok': True}
 
     @staticmethod
     def _describe(h: dict) -> str:

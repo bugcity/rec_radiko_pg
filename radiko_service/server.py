@@ -193,10 +193,10 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         """内容による集約を取り消す（移した重複のファイルを元の場所に戻す）。"""
         return svc.restore_duplicate(history_id)
 
-    @app.post('/api/history/{history_id}/delete-duplicate')
-    def delete_duplicate(history_id: int):
-        """重複として移した録音のファイルを今すぐ削除する（以後は集約を取り消せない）。"""
-        return svc.delete_duplicate(history_id)
+    @app.post('/api/history/{history_id}/delete-file')
+    def delete_file(history_id: int):
+        """録音ファイルを削除する（重複として移したものは移した先）。履歴は残り、削除したことを記録する。"""
+        return svc.delete_file(history_id)
 
     @app.get('/api/history/{history_id}/audio')
     def history_audio(history_id: int):

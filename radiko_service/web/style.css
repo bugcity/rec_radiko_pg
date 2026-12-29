@@ -75,3 +75,5 @@ td, th { border-bottom:1px solid var(--line); padding:6px; text-align:left; font
 .tree-tools { margin:0 0 4px; }
 audio.player { width: 100%; max-width: 640px; }
 .label { display:inline-block; min-width:9em; color:#444; }
+.struck { text-decoration:line-through; }
+.deleted { color:var(--ng); }

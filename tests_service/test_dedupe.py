@@ -269,8 +269,9 @@ def test_quarantine_is_deleted_after_days_and_recorded(tmp_path, audio):
     assert svc.purge()['duplicates'] == 0 and moved.exists()
     clock.set('20260206000000')
     assert svc.purge()['duplicates'] == 1 and not moved.exists()
-    d = by_station(svc)['SBC']['dedupe']
-    assert d['deleted_at'] == '20260206000000' and d['state'] == 'merged'
+    s = by_station(svc)['SBC']
+    assert s['deleted'] == {'at': '20260206000000', 'by': 'quarantine_days', 'path': str(moved)}
+    assert s['dedupe']['state'] == 'merged'
     from radiko_service.core import Invalid
     with pytest.raises(Invalid, match='削除済み'):
         svc.restore_duplicate(by_station(svc)['SBC']['id'])
@@ -308,7 +309,7 @@ def test_config_sample_and_invalid_values(tmp_path):
     assert config.load(p, env={}).dedupe.quarantine_dir == tmp_path / 'dup'
 
 
-def test_delete_now_removes_moved_file_and_cannot_restore(tmp_path, audio):
+def test_delete_file_of_merged_removes_moved_file_and_cannot_restore(tmp_path, audio):
     from radiko_service.core import Invalid, NotFound
     svc, clock = build(tmp_path, audio, quarantine_days=30)
     lfr, _ = record_both(svc, clock)
@@ -316,22 +317,20 @@ def test_delete_now_removes_moved_file_and_cannot_restore(tmp_path, audio):
     moved = Path(h['SBC']['dedupe']['moved_to'])
     assert moved.is_file()
     clock.set('20260110000000')
-    out = svc.delete_duplicate(h['SBC']['id'])
-    d = out['dedupe']
+    out = svc.delete_file(h['SBC']['id'])
     assert not moved.exists() and Path(lfr['filepath']).is_file()
-    assert d['state'] == 'merged' and d['deleted_at'] == '20260110000000' and d['deleted_by'] == 'user'
+    assert out['dedupe']['state'] == 'merged'
+    assert out['deleted'] == {'at': '20260110000000', 'by': 'user', 'path': str(moved)}
     with pytest.raises(Invalid, match='削除済み'):
         svc.restore_duplicate(h['SBC']['id'])
     with pytest.raises(Invalid, match='削除済み'):
-        svc.delete_duplicate(h['SBC']['id'])
-    with pytest.raises(Invalid, match='重複として移した録音ではない'):
-        svc.delete_duplicate(h['LFR']['id'])
+        svc.delete_file(h['SBC']['id'])
     with pytest.raises(NotFound):
-        svc.delete_duplicate(999)
+        svc.delete_file(999)
     # 期限による削除では数えない・上書きしない
     clock.set('20260301000000')
     assert svc.purge()['duplicates'] == 0
-    assert by_station(svc)['SBC']['dedupe']['deleted_by'] == 'user'
+    assert by_station(svc)['SBC']['deleted']['by'] == 'user'
 
 
 def test_purge_records_deleted_by_quarantine(tmp_path, audio):
@@ -339,42 +338,55 @@ def test_purge_records_deleted_by_quarantine(tmp_path, audio):
     record_both(svc, clock)
     clock.set('20260301000000')
     assert svc.purge()['duplicates'] == 1
-    assert by_station(svc)['SBC']['dedupe']['deleted_by'] == 'quarantine_days'
+    assert by_station(svc)['SBC']['deleted']['by'] == 'quarantine_days'
 
 
-def test_delete_now_not_for_report(tmp_path, audio):
-    from radiko_service.core import Invalid
+def test_delete_file_of_report_duplicate_removes_its_file(tmp_path, audio):
+    # action: report の重複は元の場所にファイルがある。録音ファイルの削除はその今のファイルを消す
     svc, clock = build(tmp_path, audio, action='report')
     record_both(svc, clock)
     h = by_station(svc)['SBC']
     assert h['dedupe']['state'] == 'duplicate'
-    with pytest.raises(Invalid, match='重複として移した録音ではない'):
-        svc.delete_duplicate(h['id'])
-    assert Path(h['filepath']).is_file()
+    out = svc.delete_file(h['id'])
+    assert not Path(h['filepath']).exists() and out['deleted']['path'] == h['filepath']
 
 
-def test_delete_now_not_for_restored(tmp_path, audio):
-    from radiko_service.core import Invalid
+def test_delete_file_of_restored(tmp_path, audio):
     svc, clock = build(tmp_path, audio)
     _, sbc = record_both(svc, clock)
     sid = by_station(svc)['SBC']['id']
     svc.restore_duplicate(sid)
-    with pytest.raises(Invalid, match='重複として移した録音ではない'):
-        svc.delete_duplicate(sid)
+    out = svc.delete_file(sid)
+    assert not Path(sbc['filepath']).exists() and out['deleted']['path'] == sbc['filepath']
+    assert out['dedupe']['state'] == 'restored'
+
+
+def test_delete_file_of_kept_leaves_duplicates(tmp_path, audio):
+    # 残した録音を消しても、集約した重複は重複置き場に残り、取り消せば元の場所に戻る
+    svc, clock = build(tmp_path, audio)
+    lfr, sbc = record_both(svc, clock)
+    h = by_station(svc)
+    moved = Path(h['SBC']['dedupe']['moved_to'])
+    svc.delete_file(h['LFR']['id'])
+    assert not Path(lfr['filepath']).exists() and moved.is_file()
+    s = by_station(svc)
+    assert s['LFR']['dedupe']['state'] == 'kept' and s['SBC']['audio']['available']
+    assert not s['SBC']['mergeable']   # 集約先のファイルがないので選べない
+    svc.restore_duplicate(h['SBC']['id'])
     assert Path(sbc['filepath']).is_file()
 
 
-def test_api_delete_duplicate(tmp_path, audio):
+def test_api_delete_file(tmp_path, audio):
     from fastapi.testclient import TestClient
     from radiko_service.server import create_app
     svc, clock = build(tmp_path, audio)
     record_both(svc, clock)
     c = TestClient(create_app(svc))
     h = {x['station']: x for x in c.get('/api/history').json()}
-    r = c.post(f'/api/history/{h["SBC"]["id"]}/delete-duplicate')
-    assert r.status_code == 200 and r.json()['dedupe']['deleted_by'] == 'user'
+    r = c.post(f'/api/history/{h["SBC"]["id"]}/delete-file')
+    assert r.status_code == 200 and r.json()['deleted']['by'] == 'user'
     assert not Path(h['SBC']['dedupe']['moved_to']).exists()
-    assert c.post(f'/api/history/{h["SBC"]["id"]}/delete-duplicate').status_code == 400
+    assert c.post(f'/api/history/{h["SBC"]["id"]}/delete-file').status_code == 400
     assert c.post(f'/api/history/{h["SBC"]["id"]}/restore-duplicate').status_code == 400
-    assert c.post('/api/history/999/delete-duplicate').status_code == 404
+    assert c.post('/api/history/999/delete-file').status_code == 404
     assert c.get('/api/meta').json()['quarantine_days'] == svc.cfg.dedupe.quarantine_days

@@ -28,7 +28,7 @@ def test_audio_not_available_when_deleted_missing_or_failed(tmp_path, audio):
     svc, clock = build(tmp_path, audio)
     record_both(svc, clock)
     h = by_station(svc)
-    svc.delete_duplicate(h['SBC']['id'])
+    svc.delete_file(h['SBC']['id'])
     a = by_station(svc)['SBC']['audio']
     assert not a['available'] and '削除済み' in a['reason']
     with pytest.raises(Invalid):
@@ -63,7 +63,7 @@ def test_api_audio_supports_range_and_token_in_query(tmp_path, audio):
         assert r.status_code == 206 and r.content == data[1000:2000]
         assert r.headers['content-range'] == f'bytes 1000-1999/{len(data)}'
     assert c.get('/api/history/999/audio').status_code == 404
-    c.post(f'/api/history/{h["SBC"]["id"]}/delete-duplicate')
+    c.post(f'/api/history/{h["SBC"]["id"]}/delete-file')
     assert c.get(f'/api/history/{h["SBC"]["id"]}/audio').status_code == 400
     # トークンを設定しているとき: <audio> はヘッダーを付けられないのでクエリでも受ける
     svc.cfg.server.api_token = 'secret'

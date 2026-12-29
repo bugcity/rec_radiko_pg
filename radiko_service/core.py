@@ -697,10 +697,13 @@ class Service:
         except ValueError as e:
             raise Invalid(str(e)) from e
 
-    def delete_duplicate(self, history_id: int) -> dict:
-        """重複として移した録音のファイルを今すぐ削除する（dedupe.Deduper.delete_now）。以後は集約を取り消せない。"""
+    def delete_file(self, history_id: int) -> dict:
+        """録音履歴の録音ファイルを削除する（dedupe.Deduper.delete_file）。履歴は残り、削除したことを記録する。
+
+        重複として移した録音なら移した先のファイル（保存期間を待たずに消す）。以後は集約を取り消せない。
+        """
         try:
-            return self.deduper.delete_now(history_id)
+            return self.deduper.delete_file(history_id)
         except LookupError as e:
             raise NotFound(str(e)) from e
         except ValueError as e:

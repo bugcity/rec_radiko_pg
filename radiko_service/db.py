@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS history (
     dedupe TEXT NOT NULL DEFAULT '{}',
     -- 同じ放送（局・開始・終了）の1つ前の履歴（再録音したときの前回）。add_history が入れる
     previous_id INTEGER,
+    -- 録音ファイルを削除した記録（at: 時刻、by: user / quarantine_days、path: 削除したファイル）。dedupe.Deduper.delete_file
+    deleted TEXT NOT NULL DEFAULT '{}',
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
@@ -126,6 +128,7 @@ ADDED_COLUMNS = (
     ('history', 'tags', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'dedupe', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'previous_id', 'INTEGER'),
+    ('history', 'deleted', "TEXT NOT NULL DEFAULT '{}'"),
     *(('programs', f'n_{f}', "TEXT NOT NULL DEFAULT ''") for f in ('title', 'pfm', 'desc', 'station', 'weekday', 'time')),
 )
 
@@ -148,6 +151,22 @@ class Database:
         self._lock = threading.RLock()
         self._depth = 0
         self.drop_fixed_artist()
+        self.move_dedupe_deleted()
+
+    def move_dedupe_deleted(self) -> int:
+        """以前の形式で集約の記録（dedupe.deleted_at / deleted_by）に残した削除を、録音ファイルの削除の記録（deleted）へ移す（起動時、冪等）。"""
+        n = 0
+        with self.tx() as c:
+            for r in c.execute("SELECT id, dedupe FROM history WHERE dedupe LIKE '%\"deleted_at\"%'").fetchall():
+                d = json.loads(r['dedupe'])
+                if 'deleted_at' not in d:
+                    continue
+                deleted = {'at': d.pop('deleted_at'), 'by': d.pop('deleted_by', 'quarantine_days'),
+                           'path': d.get('moved_to', '')}
+                c.execute('UPDATE history SET dedupe = ?, deleted = ? WHERE id = ?',
+                          (json.dumps(d, ensure_ascii=False), json.dumps(deleted, ensure_ascii=False), r['id']))
+                n += 1
+        return n
 
     def drop_fixed_artist(self) -> int:
         """以前の形式で固定の artist を持つルールと予約の写しから artist を外す（起動時、冪等）。
@@ -355,7 +374,7 @@ class Database:
     @staticmethod
     def _history_row(r) -> dict:
         d = dict(r)
-        for k in ('reservation_ids', 'parts', 'tags', 'dedupe'):
+        for k in ('reservation_ids', 'parts', 'tags', 'dedupe', 'deleted'):
             d[k] = json.loads(d[k])
         return d
 
@@ -375,6 +394,11 @@ class Database:
         with self.tx() as c:
             c.execute('UPDATE history SET dedupe = ? WHERE id = ?',
                       (json.dumps(dedupe, ensure_ascii=False), history_id))
+
+    def set_history_deleted(self, history_id: int, deleted: dict) -> None:
+        with self.tx() as c:
+            c.execute('UPDATE history SET deleted = ? WHERE id = ?',
+                      (json.dumps(deleted, ensure_ascii=False), history_id))
 
     def purge_history(self, before: str) -> int:
         with self.tx() as c:

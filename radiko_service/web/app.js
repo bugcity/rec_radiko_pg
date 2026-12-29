@@ -511,28 +511,15 @@ function dedupeInfo(x) {
   const why = (e) => e && e.method === 'manual' ? `根拠: 録音履歴から手動で集約（選んだ録音 ${(e.selected || []).map((i) => '#' + i).join(', ')}）`
     : e ? `根拠: 先頭${e.thresholds ? e.thresholds.compare_seconds : '?'}秒の音声指紋 ビット誤り率 ${pct(e.ber)}（しきい値 ${pct(e.thresholds && e.thresholds.max_ber)}）、一致ブロック ${pct(e.match_ratio)}（${e.blocks}ブロック）、ずれ ${e.offset_seconds}秒、長さ ${(e.durations_seconds || []).join(' / ')}秒` : '';
   if (d.state === 'merged' || d.state === 'duplicate') {
-    const deleted = d.state === 'merged' && d.deleted_at;
+    const deleted = d.state === 'merged' && x.deleted && x.deleted.at;
     const undo = h('button', {}, '集約を取り消す');
     undo.onclick = busy(undo, async () => { await api(`/api/history/${x.id}/restore-duplicate`, { method: 'POST' }); toast('元に戻した'); render(); });
-    const del = h('button', { class: 'danger' }, '重複ファイルを今すぐ削除');
-    del.onclick = () => openModal(
-      h('h2', {}, '重複ファイルを今すぐ削除する'),
-      h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
-      h('p', {}, `削除するファイル: ${d.moved_to}`),
-      h('p', { class: 'muted' }, `残した録音（履歴 #${d.into}: ${d.into_filepath || ''}）は削除しない。`),
-      h('p', {}, '削除すると集約を取り消せなくなる（元の場所に戻せない）。'),
-      h('div', { class: 'row' },
-        (() => { const ok = h('button', { class: 'danger' }, '削除する'); ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/delete-duplicate`, { method: 'POST' }); closeModal(); toast('重複ファイルを削除した'); render(); }); return ok; })(),
-        h('button', { onclick: closeModal }, 'やめる')));
-    const byWhom = d.deleted_by === 'user' ? '手動で削除' : `保存期間（${META && META.quarantine_days != null ? META.quarantine_days + '日' : 'quarantine_days'}）を過ぎて削除`;
     return h('div', { class: 'card' },
-      h('div', {}, badge('changed', '重複として集約'), deleted ? ' ' : null, deleted ? badge('failed', '重複ファイルを削除済み') : null,
-        ` 履歴 #${d.into}（${stationName(d.into_station)} ${when(d.into_start)}）に残した`),
+      h('div', {}, badge('changed', '重複として集約'), ` 履歴 #${d.into}（${stationName(d.into_station)} ${when(d.into_start)}）に残した`),
       h('div', { class: 'muted' }, why(d.evidence)),
       h('div', { class: 'muted' }, `残す方の決め方: ${d.keep_order}`),
       h('div', { class: 'muted' }, d.state === 'merged' ? `ファイル: ${d.original_path} → ${d.moved_to}` : 'ファイルは動かしていない（action: report）'),
-      deleted ? h('div', {}, `${when(d.deleted_at)} に${byWhom}した。集約は取り消せない。`) : null,
-      deleted ? null : h('div', { class: 'row' }, undo, d.state === 'merged' ? del : null));
+      deleted ? h('div', { class: 'muted' }, '重複ファイルを削除したので、集約は取り消せない。') : h('div', { class: 'row' }, undo));
   }
   const parts = [];
   if (d.state === 'kept') parts.push(h('div', {}, badge('ok', '重複を集約して残した'), ' ', d.merged.map((m) => `#${m.id} ${stationName(m.station)} ${when(m.start)}`).join(' / ')));
@@ -556,18 +543,43 @@ function rerecordInfo(x) {
     h('h2', {}, '再録音する'),
     h('p', {}, `${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
     h('p', { class: 'muted' }, `タイムフリーの聴取期限（${when(r.deadline)}）までに録音する。失敗したら期限まで通常の予約と同じく再試行する。`),
-    h('p', { class: 'muted' }, x.status === 'success' && x.filepath ? `前の録音（${x.filepath}）は消さずに残す。同じ名前のファイルがあれば別の名前で保存する。` : '保存先は前回と同じ（一致するルールがあればそのルールの設定）。'),
+    h('p', { class: 'muted' }, x.status === 'success' && x.filepath && !(x.deleted || {}).at ? `前の録音（${x.filepath}）は消さずに残す。同じ名前のファイルがあれば別の名前で保存する。` : '保存先は前回と同じ（一致するルールがあればそのルールの設定）。'),
     h('div', { class: 'row' },
       (() => { const ok = h('button', { class: 'primary' }, '再録音を予約'); ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/rerecord`, { method: 'POST' }); closeModal(); toast('再録音を予約した'); render(); }); return ok; })(),
       h('button', { onclick: closeModal }, 'やめる')));
   return h('div', { class: 'row' }, b, h('span', { class: 'muted' }, `期限 ${when(r.deadline)}`));
 }
 
+// 録音ファイルの削除の記録（history.deleted）。削除した録音は履歴に残し、削除したことを表示する
+function deletedInfo(x) {
+  const del = x.deleted || {};
+  if (!del.at) return null;
+  const byWhom = del.by === 'user' ? '手動で削除' : `重複の保存期間（${META && META.quarantine_days != null ? META.quarantine_days + '日' : 'quarantine_days'}）を過ぎて削除`;
+  return h('div', { class: 'deleted' }, badge('failed', '録音ファイルを削除済み'), ` ${when(del.at)} に${byWhom}した`,
+    del.path ? h('div', { class: 'muted' }, `削除したファイル: ${del.path}`) : null);
+}
+
+// 録音ファイルを削除する（確認してから）。消すのは今のファイル（audio.path。重複として移したものは重複置き場）
+function askDeleteFile(x) {
+  const a = x.audio || {};
+  const d = x.dedupe || {};
+  const ok = h('button', { class: 'danger' }, '削除する');
+  ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/delete-file`, { method: 'POST' }); closeModal(); toast('録音ファイルを削除した'); render(); });
+  openModal(
+    h('h2', {}, '録音ファイルを削除する'),
+    h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
+    h('p', {}, `削除するファイル: ${a.path}`),
+    d.state === 'merged' ? h('p', { class: 'muted' }, `重複置き場のファイル。残した録音（履歴 #${d.into}）は削除しない。削除すると集約を取り消せなくなる。`) : null,
+    d.state === 'kept' ? h('p', { class: 'muted' }, `この録音に集約した重複（${d.merged.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、保存期間を過ぎると削除される）。`) : null,
+    h('p', {}, '削除したファイルは元に戻せない。履歴は残り、削除したことが表示される。'),
+    h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+}
+
 // 録音の再生。<audio> は Authorization ヘッダーを付けられないので token はクエリで渡す。
 // サーバーは Range に対応するのでシークできる。押すまでプレーヤーを作らない（一覧で一斉に読み込まない）
 function audioInfo(x) {
   const a = x.audio || {};
-  if (!a.available) return x.status === 'success' && a.reason && !(x.dedupe || {}).deleted_at ? h('div', { class: 'muted' }, '再生できない: ', a.reason) : null;
+  if (!a.available) return x.status === 'success' && a.reason && !(x.deleted || {}).at ? h('div', { class: 'muted' }, '再生できない: ', a.reason) : null;
   const box = h('div', { class: 'row' });
   const moved = (x.dedupe || {}).state === 'merged';
   const b = h('button', {}, moved ? '再生（重複置き場のファイル）' : '再生');
@@ -576,10 +588,11 @@ function audioInfo(x) {
     const src = `/api/history/${x.id}/audio` + (token ? '?token=' + encodeURIComponent(token) : '');
     const player = h('audio', { controls: true, preload: 'metadata', src, class: 'player' });
     player.onerror = () => toast('再生できない（ファイルが動かされたか、トークンが違う）');
-    fill(box, player);
+    fill(box, player, del);
     player.play().catch(() => {});
   };
-  fill(box, b);
+  const del = h('button', { class: 'danger', title: 'この録音のファイルを削除する（履歴は残る）', onclick: () => askDeleteFile(x) }, moved ? '重複ファイルを削除' : '録音ファイルを削除');
+  fill(box, b, del);
   return box;
 }
 
@@ -655,13 +668,15 @@ async function viewHistory($view) {
       const cb = x.mergeable ? h('input', { type: 'checkbox', title: (x.dedupe || {}).into != null && ['merged', 'duplicate'].includes(x.dedupe.state) ? `同じ内容として集約する録音に選ぶ（集約先の #${x.dedupe.into} のまとまりとして集約する）` : '同じ内容として集約する録音に選ぶ', onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;
       return h('div', { class: 'card' },
         h('div', { class: 'row' }, cb, h('span', { class: 'muted' }, `#${x.id}`), badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`),
-          x.previous_id ? h('span', { class: 'badge changed' }, `再録音（前回 #${x.previous_id}）`) : null),
+          x.previous_id ? h('span', { class: 'badge changed' }, `再録音（前回 #${x.previous_id}）`) : null,
+          (x.deleted || {}).at ? badge('failed', 'ファイル削除済み') : null),
         h('div', {}, x.title),
         h('div', { class: 'muted' }, `ルール: ${x.rule_name} / 完了: ${when(x.finished_at)}`),
         tagLine(x.tags, x.status === 'success' ? 'タグ' : '設定する予定だったタグ'),
-        x.filepath ? h('div', { class: 'muted' }, x.filepath) : null,
+        x.filepath ? h('div', { class: 'muted' + ((x.deleted || {}).at ? ' struck' : '') }, x.filepath) : null,
         x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
         x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null,
+        deletedInfo(x),
         audioInfo(x),
         dedupeInfo(x),
         rerecordInfo(x));

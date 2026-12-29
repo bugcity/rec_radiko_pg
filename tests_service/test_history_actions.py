@@ -133,7 +133,7 @@ def test_manual_merge_merged_record_after_its_file_deleted(tmp_path, audio):
     svc, _, h = recorded(tmp_path, audio)
     lfr, sbc = h['LFR']['id'], h['SBC']['id']
     svc.merge_history([lfr, sbc])
-    svc.delete_duplicate(sbc)
+    svc.delete_file(sbc)
     s = by_station(svc)['SBC']
     assert s['mergeable'] and not s['audio']['available']
     q = third(svc, audio, tmp_path)

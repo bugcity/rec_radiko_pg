@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS history (
     previous_id INTEGER,
     -- 録音ファイルを削除した記録（at: 時刻、by: user / quarantine_days、path: 削除したファイル）。dedupe.Deduper.delete_file
     deleted TEXT NOT NULL DEFAULT '{}',
+    -- 録音履歴の連結の記録（連結の結果: sources / 連結した元: into）。concat.Concatenator
+    concat TEXT NOT NULL DEFAULT '{}',
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
@@ -129,6 +131,7 @@ ADDED_COLUMNS = (
     ('history', 'dedupe', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'previous_id', 'INTEGER'),
     ('history', 'deleted', "TEXT NOT NULL DEFAULT '{}'"),
+    ('history', 'concat', "TEXT NOT NULL DEFAULT '{}'"),
     *(('programs', f'n_{f}', "TEXT NOT NULL DEFAULT ''") for f in ('title', 'pfm', 'desc', 'station', 'weekday', 'time')),
 )
 
@@ -343,10 +346,11 @@ class Database:
         return found[0] if found else None
 
     # ---- history ----
-    def add_history(self, h: dict) -> int:
+    def add_history(self, h: dict, previous: bool = True) -> int:
+        """previous: 同じ放送の1つ前の履歴を previous_id に入れる（録音の履歴。連結の結果は放送ごとの録音ではないので入れない）。"""
         with self.tx() as c:
             prev = c.execute('SELECT MAX(id) FROM history WHERE station = ? AND start = ? AND end = ?',
-                             (h['station'], h['start'], h['end'])).fetchone()[0]
+                             (h['station'], h['start'], h['end'])).fetchone()[0] if previous else None
             cur = c.execute(
                 'INSERT INTO history (reservation_ids, station, start, end, title, pfm, genre, rule_id, rule_name, status,'
                 ' reason, filepath, attempts, parts, tags, previous_id, finished_at)'
@@ -367,14 +371,16 @@ class Database:
         if rule_id is not None:
             where.append('rule_id = ?')
             params.append(rule_id)
-        sql = 'SELECT * FROM history' + (' WHERE ' + ' AND '.join(where) if where else '')
+        # 一覧に出すのは、連結した元でも取り消した連結の結果でもない録音（concat.py）
+        where.append("json_extract(concat, '$.into') IS NULL AND json_extract(concat, '$.undone_at') IS NULL")
+        sql = 'SELECT * FROM history WHERE ' + ' AND '.join(where)
         sql += ' ORDER BY finished_at DESC, id DESC LIMIT ? OFFSET ?'
         return [self._history_row(r) for r in self.q(sql, [*params, limit, offset])]
 
     @staticmethod
     def _history_row(r) -> dict:
         d = dict(r)
-        for k in ('reservation_ids', 'parts', 'tags', 'dedupe', 'deleted'):
+        for k in ('reservation_ids', 'parts', 'tags', 'dedupe', 'deleted', 'concat'):
             d[k] = json.loads(d[k])
         return d
 
@@ -386,14 +392,20 @@ class Database:
         return found[0] if found else None
 
     def latest_history_ids(self) -> dict[tuple[str, str, str], int]:
-        """放送（局・開始・終了）ごとの最新の履歴 id。"""
+        """放送（局・開始・終了）ごとの最新の履歴 id。連結の結果は放送ごとの録音ではないので数えない。"""
         return {(r['station'], r['start'], r['end']): r['id']
-                for r in self.q('SELECT station, start, end, MAX(id) AS id FROM history GROUP BY station, start, end')}
+                for r in self.q("SELECT station, start, end, MAX(id) AS id FROM history"
+                                " WHERE json_extract(concat, '$.sources') IS NULL GROUP BY station, start, end")}
 
     def set_history_dedupe(self, history_id: int, dedupe: dict) -> None:
         with self.tx() as c:
             c.execute('UPDATE history SET dedupe = ? WHERE id = ?',
                       (json.dumps(dedupe, ensure_ascii=False), history_id))
+
+    def set_history_concat(self, history_id: int, concat: dict) -> None:
+        with self.tx() as c:
+            c.execute('UPDATE history SET concat = ? WHERE id = ?',
+                      (json.dumps(concat, ensure_ascii=False), history_id))
 
     def set_history_deleted(self, history_id: int, deleted: dict) -> None:
         with self.tx() as c:

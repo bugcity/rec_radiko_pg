@@ -13,6 +13,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from . import conditions, planner, templates
+from .concat import ConcatError, Concatenator, is_result
 from .dedupe import DUPLICATE, MERGED, Deduper
 from .config import Config
 from .db import Database
@@ -64,6 +65,7 @@ class Service:
         # ルール変更と予約生成を直列にする
         self.lock = threading.RLock()
         self.deduper = Deduper(self)
+        self.concatenator = Concatenator(self)
 
     def now(self) -> datetime:
         return self.clock()
@@ -790,6 +792,28 @@ class Service:
         except ValueError as e:
             raise Invalid(str(e)) from e
 
+    # ================= 連結（concat.py。集約とは別の操作） =================
+
+    def _concat_call(self, f, *a):
+        try:
+            return f(*a)
+        except LookupError as e:
+            raise NotFound(str(e)) from e
+        except (ValueError, ConcatError) as e:
+            raise Invalid(str(e)) from e
+
+    def concat_plan(self, ids: list[int]) -> dict:
+        """選んだ録音を連結したときの順序・保存先・方法（確認ダイアログ用。何も変えない）。"""
+        return self._concat_call(self.concatenator.plan, ids)
+
+    def concat_history(self, ids: list[int]) -> dict:
+        """選んだ録音を開始時刻順に連結する。元のファイルは重複置き場へ移す。結果の履歴を返す。"""
+        return self._concat_call(self.concatenator.join, ids)
+
+    def undo_concat(self, history_id: int) -> dict:
+        """連結を取り消す（元のファイルを元の場所に戻し、連結したファイルを消す）。"""
+        return self._concat_call(self.concatenator.undo, history_id)
+
     # ================= 再録音 =================
     # 録音履歴の放送をもう一度録音する。予約（放送ごと）を予約中に戻すだけで、録音・再試行・締め切り・
     # 履歴・集約は通常の予約と同じ。由来は「この回だけ」と同じく写しで持たせ、予約生成で一致するルールが
@@ -798,6 +822,10 @@ class Service:
     def _rerecord_state(self, h: dict, latest: dict, now: datetime) -> dict:
         deadline = self.settings.deadline(h['start'])
         out = {'available': False, 'pending': False, 'reason': '', 'deadline': deadline.strftime(TIME_FMT)}
+        if is_result(h):
+            # 再録音は放送ごと。連結の結果は放送ごとの録音ではない
+            out['reason'] = '連結した録音は再録音できない（連結を取り消せば元の録音から再録音できる）'
+            return out
         newer = latest.get((h['station'], h['start'], h['end']))
         if newer is not None and newer != h['id']:
             out['reason'] = f'この放送は後で録音し直した（履歴 #{newer}）'
@@ -1022,8 +1050,18 @@ class Service:
         return [{**h, 'rule_name': self._rule_ref(h['rule_id'], h['rule_name'], names)['name'],
                  'rerecord': self._rerecord_state(h, latest, now),
                  'mergeable': not self.deduper.mergeable(h),
+                 'join': self._join_state(h),
                  'audio': self._audio_state(h)}
                 for h in self.db.history(**kw)]
+
+    def _join_state(self, h: dict) -> dict:
+        """連結に選べるか（reason: 選べない理由）と、連結の結果なら取り消せるか（undo）。"""
+        why = self.concatenator.joinable(h)
+        out = {'available': not why, 'reason': why}
+        if is_result(h):
+            undo = self.concatenator.undoable(h)
+            out['undo'] = {'available': not undo, 'reason': undo}
+        return out
 
     def _audio_state(self, h: dict) -> dict:
         path, why = self.deduper.current_file(h)

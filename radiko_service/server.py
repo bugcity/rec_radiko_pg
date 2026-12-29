@@ -215,6 +215,27 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
             raise Invalid('keep は履歴 id')
         return svc.merge_history(ids, keep)
 
+    def _ids(body: dict) -> list[int]:
+        ids = body.get('ids')
+        if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+            raise Invalid('ids は履歴 id のリスト')
+        return ids
+
+    @app.post('/api/history/concat/preview')
+    def concat_preview(body: dict = Body(...)):
+        """選んだ録音（ids）を連結したときの順序・保存先・方法を返す（何も変えない）。"""
+        return svc.concat_plan(_ids(body))
+
+    @app.post('/api/history/concat')
+    def concat_history(body: dict = Body(...)):
+        """選んだ録音（ids）を開始時刻順に1つのファイルに連結する。元のファイルは重複置き場へ移す。"""
+        return svc.concat_history(_ids(body))
+
+    @app.post('/api/history/{history_id}/undo-concat')
+    def undo_concat(history_id: int):
+        """連結を取り消す（元のファイルを元の場所に戻し、連結したファイルを消す）。"""
+        return svc.undo_concat(history_id)
+
     @app.post('/api/history/{history_id}/rerecord')
     def rerecord(history_id: int):
         """録音履歴の放送を再録音する（タイムフリーの聴取期限内のみ）。"""

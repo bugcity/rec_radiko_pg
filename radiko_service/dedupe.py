@@ -3,7 +3,7 @@
 同じ放送回が複数の局で別の時間帯に放送される（時差ネット）と、予約・録音は放送ごとに別になる。
 録音のあと、放送内容（先頭の音声指紋。fingerprint.py）で同じと判定したものを1つに集約する。
 
-- 比べる相手: 録音に成功した履歴のうち、別の局で、放送開始が window_days 以内で、同じ番組
+- 比べる相手: 録音に成功した履歴（連結の結果・連結した元は除く。concat.py）のうち、別の局で、放送開始が window_days 以内で、同じ番組
   （同じルールの録音、または連結キーが同じ番組名）のもの。集約済み・集約を取り消したものは除く。
 - 同じの判定: 指紋の判定（fingerprint.compare）が同じ かつ 録音の長さの差が max_duration_diff_seconds 以内。
   比べられなかったもの（復号できない等）は同じとしない。
@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 from mutagen import File as MutagenFile
 
 from . import fingerprint, planner
+from .concat import is_joined, is_result
 from .models import TIME_FMT, parse_time
 from .text import series_key as make_series_key
 
@@ -48,6 +49,11 @@ OUT_OF_SCOPE = (MERGED, DUPLICATE, RESTORED)
 KEEP_ORDER = '局の順位（ルールの優先局 → station_priority → 局コード）→ 長い方 → 先の録音'
 KEEP_MANUAL = '手動で指定'
 MANUAL_EVIDENCE = {'method': 'manual', 'same': True, 'reason': '録音履歴から同じ内容として手動で集約'}
+
+
+def in_concat(h: dict) -> bool:
+    """連結の結果か連結した元。自動の比較はしない（連結は利用者の編集で、放送ごとの録音ではない）。"""
+    return is_joined(h) or is_result(h)
 
 
 def duration(path: Path) -> float | None:
@@ -85,7 +91,7 @@ class Deduper:
             "WHERE status = 'success' AND id != ? AND station != ? AND start >= ? AND start <= ?",
             (h['id'], h['station'], (s - w).strftime(TIME_FMT), (s + w).strftime(TIME_FMT)))
         return [r for r in rows
-                if r['dedupe'].get('state') not in OUT_OF_SCOPE and r['filepath'] and Path(r['filepath']).is_file()
+                if r['dedupe'].get('state') not in OUT_OF_SCOPE and not in_concat(r) and r['filepath'] and Path(r['filepath']).is_file()
                 and self.same_program(h, r)]
 
     def _keep_key(self, h: dict, durations: dict[int, float], preferred: list[str]):
@@ -123,7 +129,7 @@ class Deduper:
             return None
         db = self.svc.db
         h = db.history_entry(history_id)
-        if h is None or h['status'] != 'success' or h['dedupe'].get('state') in OUT_OF_SCOPE:
+        if h is None or h['status'] != 'success' or h['dedupe'].get('state') in OUT_OF_SCOPE or in_concat(h):
             return None
         if not h['filepath'] or not Path(h['filepath']).is_file():
             return None
@@ -171,6 +177,8 @@ class Deduper:
         それを集約した先のまとまりごと集約する（重複ファイルを削除済みでも、代表のファイルがあれば選べる）。
         取り消したもの（restored）は自動では比べないが、手動では指定できる。
         """
+        if is_joined(h):
+            return f'連結した元（履歴 #{h["concat"]["into"]} に連結済み）'
         head = self.group_head(h)
         if head is None:
             return f'集約先の履歴 #{h["dedupe"].get("into")} がない'
@@ -294,13 +302,18 @@ class Deduper:
 
     @staticmethod
     def current_file(h: dict) -> tuple[str, str]:
-        """録音ファイルの今の場所と、ないときの理由。重複として移したものは移した先、削除したものはない。"""
+        """録音ファイルの今の場所と、ないときの理由。重複として移したもの・連結した元は移した先（重複置き場）、削除したものはない。"""
         if h['status'] != 'success' or not h.get('filepath'):
             return '', '録音ファイルがない（録音に失敗した）'
         if h['deleted']:
             return '', f'録音ファイルは削除済み（{h["deleted"]["at"]}）'
         d = h['dedupe']
-        path = d['moved_to'] if d.get('state') == MERGED and d.get('moved_to') else h['filepath']
+        if is_joined(h):
+            path = h['concat']['moved_to']
+        elif d.get('state') == MERGED and d.get('moved_to'):
+            path = d['moved_to']
+        else:
+            path = h['filepath']
         if not Path(path).is_file():
             return '', f'ファイルが見つからない: {path}'
         return path, ''
@@ -323,18 +336,27 @@ class Deduper:
             return self.svc.db.history_entry(history_id)
 
     def purge(self) -> int:
-        """quarantine_days を過ぎた、移した重複のファイルを削除する（履歴には削除したことを残す）。"""
+        """quarantine_days を過ぎた、重複置き場のファイル（移した重複・連結した元）を削除する（履歴には削除したことを残す）。"""
         days = self.cfg.quarantine_days
         if days <= 0:
             return 0
         before = (self.svc.now() - timedelta(days=days)).strftime(TIME_FMT)
         n = 0
         with self.svc.lock:
-            for h in self.svc.db.history_where("WHERE dedupe LIKE '%\"state\": \"merged\"%'"):
-                d = h['dedupe']
-                if d.get('state') != MERGED or not d.get('moved_to') or h['deleted'] or d.get('at', '') >= before:
+            for h in self.svc.db.history_where(
+                    "WHERE dedupe LIKE '%\"state\": \"merged\"%' OR json_extract(concat, '$.into') IS NOT NULL"):
+                d, c = h['dedupe'], h['concat']
+                if h['deleted']:
                     continue
-                self._delete(h, d['moved_to'], 'quarantine_days')
+                if is_joined(h):
+                    path, at = c['moved_to'], c.get('joined_at', '')
+                elif d.get('state') == MERGED and d.get('moved_to'):
+                    path, at = d['moved_to'], d.get('at', '')
+                else:
+                    continue
+                if at >= before:
+                    continue
+                self._delete(h, path, 'quarantine_days')
                 n += 1
         return n
 
@@ -343,4 +365,4 @@ class Deduper:
         since = (self.svc.now() - timedelta(days=self.cfg.window_days + self.svc.cfg.recording.timefree_days)
                  ).strftime(TIME_FMT)
         return [h['id'] for h in self.svc.db.history_where("WHERE status = 'success' AND start >= ?", (since,))
-                if 'checked_at' not in h['dedupe'] and h['dedupe'].get('state') not in OUT_OF_SCOPE]
+                if 'checked_at' not in h['dedupe'] and h['dedupe'].get('state') not in OUT_OF_SCOPE and not in_concat(h)]

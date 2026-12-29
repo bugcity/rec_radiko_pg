@@ -632,7 +632,7 @@ function rerecordInfo(x) {
 function deletedInfo(x) {
   const del = x.deleted || {};
   if (!del.at) return null;
-  const byWhom = del.by === 'user' ? '手動で削除' : `重複の保存期間（${META && META.quarantine_days != null ? META.quarantine_days + '日' : 'quarantine_days'}）を過ぎて削除`;
+  const byWhom = del.by === 'user' ? '手動で削除' : del.by === 'concat_undo' ? '連結を取り消して削除' : `重複の保存期間（${META && META.quarantine_days != null ? META.quarantine_days + '日' : 'quarantine_days'}）を過ぎて削除`;
   return h('div', { class: 'deleted' }, badge('failed', '録音ファイルを削除済み'), ` ${when(del.at)} に${byWhom}した`,
     del.path ? h('div', { class: 'muted' }, `削除したファイル: ${del.path}`) : null);
 }
@@ -648,6 +648,7 @@ function askDeleteFile(x) {
     h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
     h('p', {}, `削除するファイル: ${a.path}`),
     d.state === 'merged' ? h('p', { class: 'muted' }, `重複置き場のファイル。残した録音（履歴 #${d.into}）は削除しない。削除すると集約を取り消せなくなる。`) : null,
+    ((x.concat || {}).sources || []).length ? h('p', { class: 'muted' }, `連結した元の録音（${x.concat.sources.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、連結を取り消せば元の場所に戻る）。`) : null,
     d.state === 'kept' ? h('p', { class: 'muted' }, `この録音に集約した重複（${d.merged.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、保存期間を過ぎると削除される）。`) : null,
     h('p', {}, '削除したファイルは元に戻せない。履歴は残り、削除したことが表示される。'),
     h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
@@ -721,6 +722,62 @@ function askMerge(items) {
     h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
 }
 
+// 連結（history.concat）。集約（同じ内容の重複を1つにまとめる）とは別の操作で、別の部分の録音を
+// 開始時刻の順につないで1つのファイルにする。元のファイルは重複置き場へ移し、取り消せば元に戻る
+const CONCAT_METHOD = { copy: 'そのままつないだ（形式が同じ）', reencode: '先頭の録音の形式に揃えて再エンコードした' };
+function fmtLabel(f) { return f ? `${f.codec} ${f.sample_rate}Hz ${f.channels === 1 ? 'モノラル' : f.channels === 2 ? 'ステレオ' : f.channels + 'ch'}` : ''; }
+function quarantineNote(p) {
+  const days = p && p.quarantine_days != null ? p.quarantine_days : (META && META.quarantine_days);
+  return `元のファイルは削除せず重複置き場（${p && p.quarantine_dir ? p.quarantine_dir : 'quarantine_dir'}）へ移す` +
+    (days ? `（${days}日後に削除）` : '（削除しない）') + '。それまでは「連結を取り消す」で元に戻せる。';
+}
+
+async function askConcat(items) {
+  const p = await api('/api/history/concat/preview', { method: 'POST', body: { ids: items.map((x) => x.id) } });
+  const ok = h('button', { class: 'primary' }, `${p.order.length}件を連結する`);
+  ok.onclick = busy(ok, async () => {
+    const r = await api('/api/history/concat', { method: 'POST', body: { ids: items.map((x) => x.id) } });
+    closeModal(); toast(`${r.concat.sources.length}件を連結した（履歴 #${r.id}）`); render();
+  });
+  const t = p.tags || {};
+  openModal(
+    h('h2', {}, '選んだ録音を連結する'),
+    h('p', { class: 'muted' }, '別の部分の録音を開始時刻の順につないで1つのファイルにする（同じ内容の重複をまとめる「集約」とは別の操作）。'),
+    h('div', {}, `つなぐ順（開始時刻順）:`),
+    h('ol', {}, p.order.map((o) => h('li', {}, `#${o.id} ${when(o.start, o.end)} ${stationName(o.station)} ${o.title}`,
+      h('div', { class: 'muted' }, `${o.filepath}（${fmtLabel(o.format)}）`)))),
+    h('div', {}, '連結後（先頭の録音に合わせる）:'),
+    h('ul', {},
+      h('li', {}, `保存先: ${p.filepath}`),
+      h('li', {}, ['album', 'title', 'artist'].map((k) => `${k}: ${t[k] || '（空）'}`).join(' / ')),
+      h('li', {}, p.method === 'copy' ? `形式: ${fmtLabel(p.format)}（そのままつなぐ）` : `形式が違うので、先頭の録音の形式（${fmtLabel(p.format)}）に揃えて再エンコードする（時間がかかる）`)),
+    h('p', { class: 'muted' }, quarantineNote(p)),
+    h('p', { class: 'muted' }, '録音履歴には連結した1件だけを出す。失敗したら元のファイル・履歴は変えない。'),
+    h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+}
+
+function concatInfo(x) {
+  const c = x.concat || {};
+  if (!c.sources || !c.sources.length) return null;
+  const u = (x.join || {}).undo || {};
+  const undo = h('button', {}, '連結を取り消す');
+  undo.onclick = () => {
+    const ok = h('button', { class: 'primary' }, '取り消す');
+    ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/undo-concat`, { method: 'POST' }); closeModal(); toast('連結を取り消した'); render(); });
+    openModal(h('h2', {}, '連結を取り消す'),
+      h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
+      h('div', {}, '元の録音を元の場所に戻す:'),
+      h('ul', {}, c.sources.map((s) => h('li', {}, `#${s.id} ${when(s.start, s.end)} ${stationName(s.station)} ${s.title}`, h('div', { class: 'muted' }, `${s.moved_to} → ${s.filepath}`)))),
+      h('p', { class: 'muted' }, `連結したファイル（${x.filepath}）は削除する。録音履歴には元の録音が戻る（もう一度連結もできる）。`),
+      h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+  };
+  return h('div', { class: 'card' },
+    h('div', {}, badge('changed', `${c.sources.length}件を連結`), ` ${when(c.made_at)} に連結した（${CONCAT_METHOD[c.method] || c.method}）`),
+    h('ol', { class: 'muted' }, c.sources.map((s) => h('li', {}, `#${s.id} ${when(s.start, s.end)} ${stationName(s.station)} ${s.title}`))),
+    h('div', { class: 'muted' }, `元のファイルは重複置き場: ${c.sources.map((s) => s.moved_to).join(' / ')}`),
+    u.available ? h('div', { class: 'row' }, undo) : h('div', { class: 'muted' }, '連結を取り消せない: ', u.reason));
+}
+
 // 録音履歴の表示件数の選択肢（先頭が既定）
 const HISTORY_LIMITS = [10, 50, 100, 200];
 
@@ -731,19 +788,34 @@ async function viewHistory($view) {
   const link = (o) => '#/history?' + new URLSearchParams({ ...(status ? { status } : {}), limit, ...o }).toString();
   const list = await api(`/api/history?limit=${limit}` + (status ? `&status=${status}` : ''));
   const picked = new Set();
-  const mergeBtn = h('button', { disabled: true }, '選んだ録音を同じ内容として集約');
+  const byId = new Map(list.map((x) => [x.id, x]));
+  const mergeBtn = h('button', { disabled: true, title: '同じ内容の録音のうち1つを残し、ほかを重複として重複置き場へ移す' }, '選んだ録音を同じ内容として集約');
+  const concatBtn = h('button', { disabled: true, title: '選んだ録音を開始時刻の順につないで1つのファイルにする' }, '選んだ録音を連結');
   const count = h('span', { class: 'muted' }, '');
-  const update = () => { mergeBtn.disabled = picked.size < 2; count.textContent = picked.size ? `${picked.size}件を選択` : '集約する録音を2件以上選ぶ'; };
+  const update = () => {
+    const xs = [...picked].map((i) => byId.get(i));
+    const noMerge = xs.filter((x) => !x.mergeable);
+    const noJoin = xs.filter((x) => !(x.join || {}).available);
+    mergeBtn.disabled = picked.size < 2 || noMerge.length > 0;
+    concatBtn.disabled = picked.size < 2 || noJoin.length > 0;
+    const why = noJoin.length ? ` / 連結できない: ${noJoin.map((x) => `#${x.id}（${x.join.reason}）`).join('、')}` : '';
+    const whyM = noMerge.length ? ` / 集約できない: ${noMerge.map((x) => `#${x.id}`).join('、')}` : '';
+    count.textContent = picked.size ? `${picked.size}件を選択${why}${whyM}` : '集約・連結する録音を2件以上選ぶ';
+  };
   mergeBtn.onclick = () => askMerge(list.filter((x) => picked.has(x.id)));
+  concatBtn.onclick = busy(concatBtn, () => askConcat(list.filter((x) => picked.has(x.id))));
   update();
   fill($view, h('h2', {}, '録音履歴'),
     h('div', { class: 'row' }, h('select', { onchange: (e) => go(link({ status: e.target.value })) },
       h('option', { value: '', selected: !status }, 'すべて'), h('option', { value: 'success', selected: status === 'success' }, '成功'), h('option', { value: 'failed', selected: status === 'failed' }, '失敗')),
       h('select', { title: '表示する件数（新しい順）', onchange: (e) => go(link({ limit: e.target.value })) },
         HISTORY_LIMITS.map((n) => h('option', { value: n, selected: n === limit }, `直近${n}件`))),
-      mergeBtn, count),
+      mergeBtn, concatBtn, count),
     list.length ? list.map((x) => {
-      const cb = x.mergeable ? h('input', { type: 'checkbox', title: (x.dedupe || {}).into != null && ['merged', 'duplicate'].includes(x.dedupe.state) ? `同じ内容として集約する録音に選ぶ（集約先の #${x.dedupe.into} のまとまりとして集約する）` : '同じ内容として集約する録音に選ぶ', onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;
+      const j = x.join || {};
+      const mergeTitle = !x.mergeable ? '集約には選べない' : (x.dedupe || {}).into != null && ['merged', 'duplicate'].includes(x.dedupe.state) ? `同じ内容として集約する録音に選ぶ（集約先の #${x.dedupe.into} のまとまりとして集約する）` : '同じ内容として集約する録音に選ぶ';
+      const joinTitle = j.available ? '連結する録音に選ぶ' : `連結には選べない: ${j.reason}`;
+      const cb = x.mergeable || j.available ? h('input', { type: 'checkbox', title: `${mergeTitle} / ${joinTitle}`, onchange: (e) => { if (e.target.checked) picked.add(x.id); else picked.delete(x.id); update(); } }) : null;
       return h('div', { class: 'card' },
         h('div', { class: 'row' }, cb, h('span', { class: 'muted' }, `#${x.id}`), badge(x.status, x.status === 'success' ? '成功' : '失敗'), h('b', {}, when(x.start, x.end)), stationName(x.station), h('span', { class: 'muted' }, `${x.attempts}回試行`),
           x.previous_id ? h('span', { class: 'badge changed' }, `再録音（前回 #${x.previous_id}）`) : null,
@@ -753,9 +825,11 @@ async function viewHistory($view) {
         tagLine(x.tags, x.status === 'success' ? 'タグ' : '設定する予定だったタグ'),
         x.filepath ? h('div', { class: 'muted' + ((x.deleted || {}).at ? ' struck' : '') }, x.filepath) : null,
         x.reason ? h('div', { class: 'muted' }, '理由: ', x.reason) : null,
-        x.parts.length > 1 ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結`) : null,
+        x.parts.length > 1 && !(x.concat || {}).sources ? h('div', { class: 'muted' }, `${x.parts.length}枠を連結して録音`) : null,
+        x.status === 'success' && !x.mergeable && !j.available && !(x.deleted || {}).at ? h('div', { class: 'muted' }, '集約・連結に選べない: ', j.reason) : null,
         deletedInfo(x),
         audioInfo(x),
+        concatInfo(x),
         dedupeInfo(x),
         rerecordInfo(x));
     }) : h('p', { class: 'muted' }, '履歴はない'));

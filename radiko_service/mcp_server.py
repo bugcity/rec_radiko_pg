@@ -161,7 +161,10 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         evidence.method が manual なら利用者が録音履歴から手動で集約した。
         rerecord は再録音の可否（available、期限 deadline、予約済みなら pending）。再録音・手動の集約は Web UI の録音履歴で行う。
         previous_id は同じ放送の前回の履歴（再録音した場合）。
-        audio は録音ファイルの今の場所（available、path。重複として移した録音は移した先、再生できなければ reason）。再生・録音ファイルの削除は Web UI の録音履歴で行う。"""
+        audio は録音ファイルの今の場所（available、path。重複として移した録音は移した先、再生できなければ reason）。再生・録音ファイルの削除は Web UI の録音履歴で行う。
+        concat は録音の連結（集約とは別。別の部分の録音を開始順に1ファイルにつないだもの）の記録: sources があれば連結した録音
+        （元の録音の一覧。元のファイルは重複置き場）。join は連結に選べるか（available / reason）と、連結した録音なら取り消せるか（undo）。
+        連結・取り消しは Web UI の録音履歴で行う。"""
         params = {'limit': limit} | ({'status': status} if status else {}) | ({'rule_id': rule_id} if rule_id else {})
         return api('GET', '/api/history', params=params)
 

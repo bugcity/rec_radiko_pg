@@ -1037,6 +1037,9 @@ class Service:
             lines.append(f'出演者: {h["pfm"]}')
         if h.get('filepath'):
             lines.append(f'保存先: {h["filepath"]}')
+            # 保存先の次の行から、ファイルに書いたタグ（Recorder._tag で書く項目）
+            tags = h.get('tags') or {}
+            lines += [f'{k}: {tags.get(k, "")}' for k in ('album', 'title', 'artist')]
         if h.get('reason'):
             lines.append(f'理由: {h["reason"]}')
         return '\n'.join(lines)

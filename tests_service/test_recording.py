@@ -168,6 +168,13 @@ def test_success_notification_when_enabled(env):
     clock.set('20260106030500')
     svc.run_due()
     assert svc.notifier.sent[0][0] == '録音完了: オードリーのオールナイトニッポン'
+    # 保存先の次の行から、ファイルに書いたタグが並ぶ
+    h = svc.history(status='success')[0]
+    lines = svc.notifier.sent[0][1].splitlines()
+    i = lines.index(f'保存先: {h["filepath"]}')
+    assert lines[i + 1:i + 4] == [f'album: {h["tags"]["album"]}', f'title: {h["tags"]["title"]}',
+                                  f'artist: {h["tags"]["artist"]}']
+    assert h['tags']['album'] == 'オードリーのANN'
 
 
 def test_purge_history_retention(env):

@@ -821,3 +821,22 @@
   - LXC 124 への反映はあんこ側で行う。実データでの確認（実録音の長さ・形式の組み合わせ、再エンコードの所要時間）は未実施。
   - 判断で決めた点（QUESTIONS には止める必要のあるものはないと判断し、書いていない）: 取り消した結果の行は一覧に出さない（記録は DB に残る）／集約のまとまりに入っている録音は連結に選べない（集約を取り消してから）／
     連結の結果は再録音できない／重なりのある録音どうしの連結も開始順にそのままつなぐ（重なりの除去はしない）。違う扱いがよければ指示してほしい。
+
+## 2026-12-30 指示（INSTRUCTION_NOTIFY_TAGS）: 通知メールにタグ内容を追加
+
+- やったこと: 録音完了の通知本文（`radiko_service/core.py` の `_describe`）で、`保存先:` の次の行から、ファイルに書いたタグを
+  `album: …` / `title: …` / `artist: …` の3行で並べる。値は履歴に記録したタグ（`Recorder._tag` が書くのと同じ値）。
+  メールと Slack は同じ本文を使うので、Slack にも同じ内容が入る。
+  失敗の通知は保存先の行がない（ファイルを書いていない）ので、タグ行も出さない。
+  例:
+  ```
+  保存先: /storage/オードリー/20260106_オードリーのオールナイトニッポン.m4a
+  album: オードリーのANN
+  title: 20260106_オードリーのオールナイトニッポン
+  artist: オードリー
+  ```
+- テスト: `tests_service/test_recording.py::test_success_notification_when_enabled` に、本文の `保存先:` 行の直後3行が album / title / artist（履歴のタグと同じ値）であることの確認を追加。
+- テスト結果:
+  - `uv run --group service pytest -q tests_service` → `245 passed in 44.99s`
+  - 現行版: `uv run pytest -q test_radiko.py` → `44 passed in 0.20s`。現行版のファイルはブランチ起点 199bffc から差分なし（`git diff --stat 199bffc -- radiko rec_radiko_pg.py rec_radiko_pg.sh test_radiko.py config_loader gmail` が空）。
+- 残件: LXC 124 への反映はあんこ側で行う。実メールでの確認は未実施。

@@ -12,6 +12,8 @@ button, .btn { font:inherit; padding:6px 12px; border:1px solid var(--line); bac
 button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
 button.danger { color:var(--ng); border-color:var(--ng); }
 button:disabled { opacity:.5; cursor:default; }
+button.running { opacity:.8; cursor:progress; }
+button.running::before { content:''; display:inline-block; width:12px; height:12px; margin-right:6px; vertical-align:-1px; border:2px solid currentColor; border-top-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
 input, select, textarea { font:inherit; padding:6px 8px; border:1px solid #ccc; border-radius:6px; background:#fff; max-width:100%; }
 textarea { width:100%; font-family:ui-monospace, monospace; font-size:13px; }
 .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }

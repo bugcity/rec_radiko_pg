@@ -250,18 +250,20 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         return svc.health()
 
     fetch_thread: dict[str, threading.Thread | None] = {'t': None}
+    fetch_lock = threading.Lock()   # 「取得中か」の確認と開始を1つにする（同時に押しても1回だけ始める）
 
     @app.post('/api/fetch')
     def fetch(wait: bool = False):
         """番組表をすぐ取得する。全局だと数分かかるので既定ではバックグラウンドで行う。"""
         if wait:
             return svc.fetch_programs()
-        t = fetch_thread['t']
-        if t is not None and t.is_alive():
-            return {'started': False, 'detail': '取得中'}
-        fetch_thread['t'] = threading.Thread(target=svc.fetch_programs, name='fetch', daemon=True)
-        fetch_thread['t'].start()
-        return {'started': True}
+        with fetch_lock:
+            t = fetch_thread['t']
+            if t is not None and t.is_alive():
+                return {'started': False, 'detail': '取得中'}
+            fetch_thread['t'] = threading.Thread(target=svc.fetch_programs, name='fetch', daemon=True)
+            fetch_thread['t'].start()
+            return {'started': True}
 
     # ---- 設定 ----
     @app.get('/api/settings/notify')

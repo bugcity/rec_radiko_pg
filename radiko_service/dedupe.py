@@ -64,6 +64,12 @@ def duration(path: Path) -> float | None:
         return None
 
 
+def comparable(h: dict) -> bool:
+    """自動の集約で比べる・集約する録音か。比べる前と、集約する直前（比べるあいだに変わりうる）の両方で使う。"""
+    return (h['status'] == 'success' and not h['deleted'] and h['dedupe'].get('state') not in OUT_OF_SCOPE
+            and not in_concat(h) and bool(h['filepath']) and Path(h['filepath']).is_file())
+
+
 class Deduper:
     def __init__(self, svc: Service):
         self.svc = svc
@@ -90,9 +96,7 @@ class Deduper:
         rows = self.svc.db.history_where(
             "WHERE status = 'success' AND id != ? AND station != ? AND start >= ? AND start <= ?",
             (h['id'], h['station'], (s - w).strftime(TIME_FMT), (s + w).strftime(TIME_FMT)))
-        return [r for r in rows
-                if r['dedupe'].get('state') not in OUT_OF_SCOPE and not in_concat(r) and r['filepath'] and Path(r['filepath']).is_file()
-                and self.same_program(h, r)]
+        return [r for r in rows if comparable(r) and self.same_program(h, r)]
 
     def _keep_key(self, h: dict, durations: dict[int, float], preferred: list[str]):
         rank = planner.ranker(preferred + list(self.svc.settings.station_priority))
@@ -129,9 +133,7 @@ class Deduper:
             return None
         db = self.svc.db
         h = db.history_entry(history_id)
-        if h is None or h['status'] != 'success' or h['dedupe'].get('state') in OUT_OF_SCOPE or in_concat(h):
-            return None
-        if not h['filepath'] or not Path(h['filepath']).is_file():
+        if h is None or not comparable(h):
             return None
         comparisons, matches = [], []
         durations = {h['id']: duration(Path(h['filepath']))}
@@ -148,7 +150,12 @@ class Deduper:
                 durations[c['id']] = duration(Path(c['filepath']))
                 matches.append((c, ev))
         with self.svc.lock:
+            # 比べるあいだはロックを持たないので、その間に集約・連結・削除された録音は集約しない（ファイルを二重に動かさない）
             h = db.history_entry(history_id)
+            if h is None:
+                return None
+            matches = [(c, ev) for c, ev in ((db.history_entry(c['id']), ev) for c, ev in matches)
+                       if c is not None and comparable(c)] if comparable(h) else []
             d = {**h['dedupe'], 'checked_at': self.svc.now_str(), 'comparisons': comparisons}
             db.set_history_dedupe(h['id'], d)
             if matches:
@@ -185,6 +192,8 @@ class Deduper:
         via = '' if head['id'] == h['id'] else f'集約先の #{head["id"]} の'
         if head['status'] != 'success':
             return f'{via}成功した録音ではない'
+        if head['deleted']:
+            return f'{via}録音ファイルは削除済み（{head["deleted"]["at"]}）'
         if not head['filepath'] or not Path(head['filepath']).is_file():
             return f'{via}ファイルがない: {head["filepath"]}'
         return ''

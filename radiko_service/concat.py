@@ -19,6 +19,9 @@
 
 連結後のタグ・保存先・ファイル名は先頭（最も早い開始）の録音のもの。ファイルは先頭の録音の場所に置く。
 失敗したら元のファイル・履歴は変えない（作業用の場所で作って確かめてから入れ替え、入れ替えの途中の失敗は戻す）。
+
+二重実行: 連結（join）は1つずつ行う（join_lock）。後から来た連結は先の連結が終わるのを待ち、同じ録音の組がすでに
+1つに連結されていれば、何もせずその結果を返す（existing）。一部だけ重なる組は「連結した元」なので選べない（理由を返す）。
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -108,6 +112,8 @@ def move(src: Path, dst: Path) -> None:
 class Concatenator:
     def __init__(self, svc: Service):
         self.svc = svc
+        # 連結を直列にする。作るあいだも持つので、ほかの操作を止めないよう svc.lock とは分ける（取る順は join_lock → svc.lock）
+        self.join_lock = threading.Lock()
 
     @property
     def qdir(self) -> Path:
@@ -187,6 +193,16 @@ class Concatenator:
 
     # ---------- 連結 ----------
 
+    def existing(self, ids: list[int]) -> dict | None:
+        """ids（ちょうどこの組）をすでに連結した結果の履歴。なければ None。"""
+        ids = {int(i) for i in ids}
+        entries = [self.svc.db.history_entry(i) for i in ids]
+        into = {h['concat']['into'] if h is not None and is_joined(h) else None for h in entries}
+        if len(into) != 1 or None in into:
+            return None
+        r = self.svc.db.history_entry(into.pop())
+        return r if r is not None and {s['id'] for s in r['concat'].get('sources', [])} == ids else None
+
     def _build(self, plan: dict, work: Path) -> Path:
         """作業用の場所に連結したファイルを作り、長さとタグまで確かめる。"""
         files = [Path(o['filepath']) for o in plan['order']]
@@ -230,9 +246,16 @@ class Concatenator:
         return out
 
     def join(self, ids: list[int]) -> dict:
-        """ids を開始時刻順に連結する。結果の履歴を返す。"""
+        """ids を開始時刻順に連結する。結果の履歴を返す（同じ組を連結済みならその結果）。"""
+        with self.join_lock:
+            return self._join(ids)
+
+    def _join(self, ids: list[int]) -> dict:
         svc = self.svc
         with svc.lock:
+            done = self.existing(ids)
+            if done is not None:
+                return done
             plan = self.plan(ids)
         tmp = Path(svc.cfg.tmp_dir)
         tmp.mkdir(parents=True, exist_ok=True)

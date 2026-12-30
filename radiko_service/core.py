@@ -381,8 +381,13 @@ class Service:
         return {k: v for k, v in out.items() if v is not None}
 
     def add_rule(self, rule: Rule) -> dict:
+        """ルールを追加する。まったく同じ内容のルールがすでにあれば増やさず、それを返す（二重の追加で同じルールを2つ作らない）。"""
         with self.lock:
             self._validate_rule(rule)
+            same = next((r for r in self.db.rules() if replace(
+                r, id=rule.id, created_at=rule.created_at, updated_at=rule.updated_at) == rule), None)
+            if same is not None:
+                return same.to_dict()
             rule_id = self.db.insert_rule(rule, self.now_str())
             self.regenerate()
             return self.db.rule(rule_id).to_dict()

@@ -142,16 +142,74 @@ function stationListEditor(list, onChange, emptyText) {
 function badge(cls, text) { return h('span', { class: 'badge ' + cls }, text || cls); }
 const STATE_JA = { scheduled: '予約中', recording: '録音中', done: '録音済み', failed: '失敗', cancelled: '取消' };
 function params() { const q = location.hash.split('?')[1] || ''; return Object.fromEntries(new URLSearchParams(q)); }
-function go(hash) { location.hash = hash; }
-function busy(btn, fn) {
-  return async (...a) => {
-    btn.disabled = true;
-    try { await fn(...a); } catch (e) { toast('エラー: ' + e.message); } finally { btn.disabled = false; }
-  };
+function currentPath() { return location.hash.replace(/^#/, '').split('?')[0] || '/guide'; }
+// 画面を移る。移り終わる（新しい画面に切り替わる）と解決する。すでにその画面なら描き直す
+function go(hash) {
+  if (location.hash === hash) return render();
+  return new Promise((done) => { window.addEventListener('hashchange', done, { once: true }); location.hash = hash; });
+}
+// 今も path の画面なら描き直す（操作のあいだに別の画面へ移っていれば何もしない。入力中の画面を消さない）
+function refreshPage(path) { return currentPath() === path ? render() : undefined; }
+
+// ---------- 操作（サーバーの状態を変えるボタン） ----------
+// 定義: 実行中の操作の対象には、終わるまで別の操作も同じ操作も始められない。
+// 実行中かどうかはボタン（要素）ではなく対象ごとに持つ。選択の変更・ダイアログの開き直し・再描画でボタンが
+// 変わっても、同じ対象のボタンは同じ状態になる。操作が終わるのは、サーバーの応答の後、画面を描き直し終えたとき。
+// サーバーの状態を変えるボタンは、確認ダイアログを開くボタンも確定のボタンも、すべて opButton で作る。
+const RUNNING = new Map();      // 対象 → 実行中の操作の名前
+const OP_BUTTONS = new WeakMap();
+// op: 操作の名前（開くボタンと確定のボタンで同じ） / targets: 対象のリスト / enabled: 実行中でないとき押せる条件（変わったら paintOp）
+// refresh: 成否にかかわらず、終わったら操作を始めた画面を描き直す（一覧の画面。失敗の原因が古い表示でも今の状態になる）
+function opButton(op, targets, label, fn, { enabled = () => true, refresh = false, ...attrs } = {}) {
+  const btn = h('button', attrs);
+  OP_BUTTONS.set(btn, { op, targets, label, enabled, title: attrs.title || '' });
+  btn.setAttribute('data-op', op);
+  btn.addEventListener('click', () => runOp(op, targets, () => fn(btn), refresh));
+  paintOp(btn);
+  return btn;
+}
+function paintOp(btn) {
+  const b = OP_BUTTONS.get(btn);
+  const on = b.targets.filter((t) => RUNNING.has(t));
+  const mine = on.some((t) => RUNNING.get(t) === b.op);
+  btn.disabled = on.length > 0 || !b.enabled();
+  btn.classList.toggle('running', mine);
+  btn.textContent = mine ? `${b.label}（実行中…）` : b.label;
+  btn.title = on.length && !mine ? '同じ対象の別の操作を実行中' : b.title;
+}
+function paintOps() {
+  document.querySelectorAll('button[data-op]').forEach(paintOp);
+  // ダイアログを閉じても操作は止まらないので、実行中は「やめる」と書かない
+  const going = !!$modalBody.querySelector('button.running');
+  $modalBody.querySelectorAll('button.dismiss').forEach((b) => { b.textContent = going ? '閉じる（実行は続く）' : b.dataset.label; });
+}
+async function runOp(op, targets, fn, refresh) {
+  if (targets.some((t) => RUNNING.has(t))) return;
+  const path = currentPath();
+  targets.forEach((t) => RUNNING.set(t, op));
+  paintOps();
+  try {
+    try { await fn(); } catch (e) { toast('エラー: ' + e.message); }
+    if (refresh) await refreshPage(path);
+  } finally {
+    targets.forEach((t) => RUNNING.delete(t));
+    paintOps();
+  }
 }
 
-function openModal(...children) { fill($modalBody, ...children); $modal.classList.remove('hidden'); }
-function closeModal() { $modal.classList.add('hidden'); fill($modalBody, ); }
+let modalClosed = null;   // 開いているダイアログが閉じた（別のダイアログに替わった）ときに呼ぶ
+function openModal(...children) {
+  const f = modalClosed; modalClosed = null; if (f) f();
+  fill($modalBody, ...children); $modal.classList.remove('hidden'); paintOps();
+}
+// from: 操作の確定ボタン。そのボタンのあるダイアログだけを閉じる（実行中に閉じて別のダイアログを開いていれば、それは閉じない）
+function closeModal(from) {
+  if (from instanceof HTMLElement && !$modalBody.contains(from)) return;
+  const f = modalClosed; modalClosed = null;
+  $modal.classList.add('hidden'); fill($modalBody);
+  if (f) f();
+}
+function dismissButton(label = 'やめる') { return h('button', { class: 'dismiss', 'data-label': label, onclick: () => closeModal() }, label); }
 $modal.addEventListener('click', (e) => { if (e.target === $modal) closeModal(); });
 
 // ---------- 番組 ----------
@@ -165,26 +223,29 @@ function progCard(p) {
     p.pfm ? h('div', { class: 'pfm' }, p.pfm) : null);
 }
 
+// 「この回だけ録音」（番組の詳細とおすすめ）
+function onceButton(p) {
+  return opButton('once', [`broadcast:${p.station}/${p.start}/${p.end}`], 'この回だけ録音', async (btn) => {
+    await api('/api/reservations/once', { method: 'POST', body: { station: p.station, start: p.start, end: p.end } });
+    toast('予約した'); closeModal(btn);
+  }, { class: 'primary', refresh: true });
+}
+
 async function showProgram(p0) {
   const p = await api(`/api/program?station=${p0.station}&start=${p0.start}&end=${p0.end}`);
   const r = p.reservation;
   const actions = h('div', { class: 'row' });
   if (!r || r.state === 'cancelled') {
     if (p.recordable) {
-      const once = h('button', { class: 'primary' }, 'この回だけ録音');
-      once.onclick = busy(once, async () => {
-        await api('/api/reservations/once', { method: 'POST', body: { station: p.station, start: p.start, end: p.end } });
-        toast('予約した'); closeModal(); render();
-      });
-      actions.append(once);
+      actions.append(onceButton(p));
     }
   } else if (r.state === 'scheduled') {
-    const c = h('button', { class: 'danger' }, 'この回の予約を取り消す');
-    c.onclick = busy(c, async () => { await api(`/api/reservations/${r.id}/cancel`, { method: 'POST' }); toast('取り消した'); closeModal(); render(); });
-    actions.append(c);
+    actions.append(opButton('cancel', [`reservation:${r.id}`], 'この回の予約を取り消す', async (btn) => {
+      await api(`/api/reservations/${r.id}/cancel`, { method: 'POST' }); toast('取り消した'); closeModal(btn);
+    }, { class: 'danger', refresh: true }));
   }
   actions.append(h('button', { onclick: () => { closeModal(); go(`#/rules/new?station=${p.station}&start=${p.start}&end=${p.end}`); } }, '毎回録音（ルールを作る）'));
-  actions.append(h('button', { onclick: closeModal }, '閉じる'));
+  actions.append(dismissButton('閉じる'));
   openModal(
     p.img ? h('img', { src: p.img, alt: '' }) : null,
     h('h2', {}, p.title),
@@ -272,12 +333,10 @@ async function viewUpcoming($view) {
   const list = await api('/api/upcoming' + (all ? '?include_cancelled=true' : ''));
   const items = list.map((u) => {
     const ids = u.parts.map((p) => p.id);
-    const btn = u.state === 'cancelled'
-      ? h('button', {}, '戻す') : u.state === 'scheduled' ? h('button', { class: 'danger' }, '取り消す') : null;
-    if (btn) btn.onclick = busy(btn, async () => {
-      for (const id of ids) await api(`/api/reservations/${id}/${u.state === 'cancelled' ? 'restore' : 'cancel'}`, { method: 'POST' });
-      render();
-    });
+    const change = (op, label, attrs) => opButton(op, ids.map((id) => `reservation:${id}`), label, async () => {
+      for (const id of ids) await api(`/api/reservations/${id}/${op}`, { method: 'POST' });
+    }, { ...attrs, refresh: true });
+    const btn = u.state === 'cancelled' ? change('restore', '戻す') : u.state === 'scheduled' ? change('cancel', '取り消す', { class: 'danger' }) : null;
     return h('div', { class: 'card' },
       h('div', { class: 'row' }, h('b', {}, when(u.start, u.end)), stationName(u.station), badge(u.state, STATE_JA[u.state]),
         u.detached ? badge('warn', 'ルールの写し') : null, u.parts.length > 1 ? badge('changed', `${u.parts.length}枠を連結`) : null,
@@ -493,26 +552,25 @@ async function viewRuleEdit(id, $view) {
         m.concat ? h('div', { class: 'muted' }, m.concat_head ? `${m.concat.length}枠を連結: ` : '前の枠と連結: ', m.concat.map((c) => `${hm(c.start)}-${hm(c.end)}`).join(', ')) : null)));
   }
 
-  const save = h('button', { class: 'primary' }, isNew ? '確定して追加' : '確定して変更');
-  save.onclick = busy(save, async () => {
+  const target = [`rule:${id}`];
+  const save = opButton('save', target, isNew ? '確定して追加' : '確定して変更', async () => {
     if (!lastDry) throw new Error(dryState.childNodes.length ? 'dry-run の結果を待っている' : 'dry-run が通っていない');
     if (isNew) {
       await api('/api/rules', { method: 'POST', body: { rule } });
-      toast('ルールを追加した'); go('#/rules'); return;
+      toast('ルールを追加した'); await go('#/rules'); return;
     }
     const keep = await askKeep(lastDry.impact.removed);
     if (keep === null) return;
     await api(`/api/rules/${id}`, { method: 'PUT', body: { rule, keep } });
-    toast('ルールを変更した'); go('#/rules');
-  });
-  const del = isNew ? null : h('button', { class: 'danger' }, 'ルールを削除');
-  if (del) del.onclick = busy(del, async () => {
+    toast('ルールを変更した'); await go('#/rules');
+  }, { class: 'primary' });
+  const del = isNew ? null : opButton('delete', target, 'ルールを削除', async () => {
     const d = await api('/api/rules/dry-run', { method: 'POST', body: { replace_id: +id, remove: true } });
     const keep = await askKeep(d.impact.removed, true);
     if (keep === null) return;
     await api(`/api/rules/${id}?keep=${keep.join(',')}`, { method: 'DELETE' });
-    toast('ルールを削除した'); go('#/rules');
-  });
+    toast('ルールを削除した'); await go('#/rules');
+  }, { class: 'danger' });
 
   fill($view, 
     h('h2', {}, isNew ? '新しいルール' : `ルールの編集: ${rule.name}`),
@@ -541,7 +599,7 @@ async function viewRuleEdit(id, $view) {
 }
 
 function askKeep(removed, isDelete) {
-  // 由来がなくなる予約を残すか選ぶ。null なら中止。
+  // 由来がなくなる予約を残すか選ぶ。null なら中止（「やめる」でも、枠の外を押して閉じても）。
   return new Promise((resolve) => {
     if (!removed.length && !isDelete) { resolve([]); return; }
     const boxes = removed.map((x) => ({ x, cb: h('input', { type: 'checkbox' }) }));
@@ -550,8 +608,9 @@ function askKeep(removed, isDelete) {
       removed.length ? h('p', {}, 'この変更で消える予約がある。残すものに印を付ける（変更前のルールを予約側に記録して残す）。') : h('p', {}, '消える予約はない。'),
       boxes.map(({ x, cb }) => h('label', { class: 'row' }, cb, `${when(x.start, x.end)} [${x.station}] ${x.title}`)),
       h('div', { class: 'row' },
-        h('button', { class: 'primary', onclick: () => { closeModal(); resolve(boxes.filter((b) => b.cb.checked).map((b) => b.x.reservation_id).filter(Boolean)); } }, '確定'),
-        h('button', { onclick: () => { closeModal(); resolve(null); } }, 'やめる')));
+        h('button', { class: 'primary', onclick: () => { resolve(boxes.filter((b) => b.cb.checked).map((b) => b.x.reservation_id).filter(Boolean)); closeModal(); } }, '確定'),
+        dismissButton()));
+    modalClosed = () => resolve(null);
   });
 }
 
@@ -563,15 +622,13 @@ async function viewRecommend($view) {
     h('p', { class: 'muted' }, '録音履歴から、まだ予約していない番組を提案する。'),
     list.length ? list.map((r) => {
       const p = r.program;
-      const once = h('button', { class: 'primary' }, 'この回だけ録音');
-      once.onclick = busy(once, async () => { await api('/api/reservations/once', { method: 'POST', body: { station: p.station, start: p.start, end: p.end } }); toast('予約した'); render(); });
       return h('div', { class: 'card' },
         h('div', { class: 'row' }, badge('changed', KIND[r.kind]), h('b', {}, when(p.start, p.end)), stationName(p.station)),
         h('div', { class: 'item', onclick: () => showProgram(p) }, p.title, p.pfm ? h('span', { class: 'muted' }, ` / ${p.pfm}`) : null),
         r.other_stations.length ? h('div', { class: 'muted' }, '同じ放送回: ', r.other_stations.map((o) => `${stationName(o.station)} ${when(o.start, o.end)}`).join(' / ')) : null,
         h('div', { class: 'muted' }, '根拠: ', r.reason),
         h('ul', { class: 'muted' }, r.evidence.map((e) => h('li', {}, `${when(e.start)} ${e.title}`))),
-        h('div', { class: 'row' }, once, h('button', { onclick: () => go(`#/rules/new?station=${p.station}&start=${p.start}&end=${p.end}`) }, '毎回録音（ルールを作る）')));
+        h('div', { class: 'row' }, onceButton(p), h('button', { onclick: () => go(`#/rules/new?station=${p.station}&start=${p.start}&end=${p.end}`) }, '毎回録音（ルールを作る）')));
     }) : h('p', { class: 'muted' }, '提案はない（録音履歴がたまると出る）'));
 }
 
@@ -582,6 +639,9 @@ function tagLine(t, label) {
   return h('div', { class: 'muted' }, `${label}: ` + ['artist', 'album', 'title'].map((k) => `${k}: ${t[k] || '（空）'}`).join(' / '));
 }
 
+// 録音履歴の操作の対象（録音ごと）
+function recTargets(items) { return items.map((x) => `rec:${x.id}`); }
+
 // 内容による集約の記録（history.dedupe）
 function dedupeInfo(x) {
   const d = x.dedupe || {};
@@ -590,8 +650,9 @@ function dedupeInfo(x) {
     : e ? `根拠: 先頭${e.thresholds ? e.thresholds.compare_seconds : '?'}秒の音声指紋 ビット誤り率 ${pct(e.ber)}（しきい値 ${pct(e.thresholds && e.thresholds.max_ber)}）、一致ブロック ${pct(e.match_ratio)}（${e.blocks}ブロック）、ずれ ${e.offset_seconds}秒、長さ ${(e.durations_seconds || []).join(' / ')}秒` : '';
   if (d.state === 'merged' || d.state === 'duplicate') {
     const deleted = d.state === 'merged' && x.deleted && x.deleted.at;
-    const undo = h('button', {}, '集約を取り消す');
-    undo.onclick = busy(undo, async () => { await api(`/api/history/${x.id}/restore-duplicate`, { method: 'POST' }); toast('元に戻した'); render(); });
+    const undo = opButton('unmerge', recTargets([x]), '集約を取り消す', async () => {
+      await api(`/api/history/${x.id}/restore-duplicate`, { method: 'POST' }); toast('元に戻した');
+    }, { refresh: true });
     return h('div', { class: 'card' },
       h('div', {}, badge('changed', '重複として集約'), ` 履歴 #${d.into}（${stationName(d.into_station)} ${when(d.into_start)}）に残した`),
       h('div', { class: 'muted' }, why(d.evidence)),
@@ -616,15 +677,16 @@ function rerecordInfo(x) {
       h('span', { class: 'muted' }, `${(() => { const t = r.next_attempt_at || r.record_at; return META && t <= META.now ? '次の確認で録音' : `録音 ${when(t)} 以降`; })()} / 期限 ${when(r.deadline)}`));
   }
   if (!r.available) return r.reason && !r.reason.includes('期限') ? h('div', { class: 'muted' }, r.reason) : null;
-  const b = h('button', {}, '再録音');
-  b.onclick = () => openModal(
+  const b = opButton('rerecord', recTargets([x]), '再録音', () => openModal(
     h('h2', {}, '再録音する'),
     h('p', {}, `${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
     h('p', { class: 'muted' }, `タイムフリーの聴取期限（${when(r.deadline)}）までに録音する。失敗したら期限まで通常の予約と同じく再試行する。`),
     h('p', { class: 'muted' }, x.status === 'success' && x.filepath && !(x.deleted || {}).at ? `前の録音（${x.filepath}）は消さずに残す。同じ名前のファイルがあれば別の名前で保存する。` : '保存先は前回と同じ（一致するルールがあればそのルールの設定）。'),
     h('div', { class: 'row' },
-      (() => { const ok = h('button', { class: 'primary' }, '再録音を予約'); ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/rerecord`, { method: 'POST' }); closeModal(); toast('再録音を予約した'); render(); }); return ok; })(),
-      h('button', { onclick: closeModal }, 'やめる')));
+      opButton('rerecord', recTargets([x]), '再録音を予約', async (btn) => {
+        await api(`/api/history/${x.id}/rerecord`, { method: 'POST' }); closeModal(btn); toast('再録音を予約した');
+      }, { class: 'primary', refresh: true }),
+      dismissButton())));
   return h('div', { class: 'row' }, b, h('span', { class: 'muted' }, `期限 ${when(r.deadline)}`));
 }
 
@@ -641,8 +703,9 @@ function deletedInfo(x) {
 function askDeleteFile(x) {
   const a = x.audio || {};
   const d = x.dedupe || {};
-  const ok = h('button', { class: 'danger' }, '削除する');
-  ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/delete-file`, { method: 'POST' }); closeModal(); toast('録音ファイルを削除した'); render(); });
+  const ok = opButton('delete', recTargets([x]), '削除する', async (btn) => {
+    await api(`/api/history/${x.id}/delete-file`, { method: 'POST' }); closeModal(btn); toast('録音ファイルを削除した');
+  }, { class: 'danger', refresh: true });
   openModal(
     h('h2', {}, '録音ファイルを削除する'),
     h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
@@ -651,7 +714,7 @@ function askDeleteFile(x) {
     ((x.concat || {}).sources || []).length ? h('p', { class: 'muted' }, `連結した元の録音（${x.concat.sources.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、連結を取り消せば元の場所に戻る）。`) : null,
     d.state === 'kept' ? h('p', { class: 'muted' }, `この録音に集約した重複（${d.merged.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、保存期間を過ぎると削除される）。`) : null,
     h('p', {}, '削除したファイルは元に戻せない。履歴は残り、削除したことが表示される。'),
-    h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+    h('div', { class: 'row' }, ok, dismissButton()));
 }
 
 // 録音の再生。<audio> は Authorization ヘッダーを付けられないので token はクエリで渡す。
@@ -670,7 +733,8 @@ function audioInfo(x) {
     fill(box, player, del);
     player.play().catch(() => {});
   };
-  const del = h('button', { class: 'danger', title: 'この録音のファイルを削除する（履歴は残る）', onclick: () => askDeleteFile(x) }, moved ? '重複ファイルを削除' : '録音ファイルを削除');
+  const del = opButton('delete', recTargets([x]), moved ? '重複ファイルを削除' : '録音ファイルを削除', () => askDeleteFile(x),
+    { class: 'danger', title: 'この録音のファイルを削除する（履歴は残る）' });
   fill(box, b, del);
   return box;
 }
@@ -698,19 +762,18 @@ function askMerge(items) {
   if (list.length < 2) {
     openModal(h('h2', {}, '同じ内容として集約する'),
       h('p', {}, `選んだ録音はすべて既に #${list[0].id} にまとまっている。ほかの録音も選ぶ。`),
-      h('div', { class: 'row' }, h('button', { onclick: closeModal }, '閉じる')));
+      h('div', { class: 'row' }, dismissButton('閉じる')));
     return;
   }
   // 残す録音には各まとまりの代表を選ぶ（集約済みの録音を選んでも、その代表を残すのと同じ）
   const radios = [{ v: AUTO, label: '自動で決める（局の順位 → 長い方 → 先の録音）' },
     ...list.map((g) => ({ v: String(g.head ? g.id : g.members[0].id), label: label(g) }))]
     .map((o, i) => ({ ...o, el: h('input', { type: 'radio', name: 'keep', value: o.v, checked: i === 0 }) }));
-  const ok = h('button', { class: 'primary' }, '集約する');
-  ok.onclick = busy(ok, async () => {
+  const ok = opButton('merge', ['merge', ...recTargets(items)], '集約する', async (btn) => {
     const v = radios.find((r) => r.el.checked).v;
     const r = await api('/api/history/merge', { method: 'POST', body: { ids: items.map((x) => x.id), ...(v === AUTO ? {} : { keep: +v }) } });
-    closeModal(); toast(`#${r.kept.id} を残して ${r.merged.length}件を集約した`); render();
-  });
+    closeModal(btn); toast(`#${r.kept.id} を残して ${r.merged.length}件を集約した`);
+  }, { class: 'primary', refresh: true });
   openModal(
     h('h2', {}, '同じ内容として集約する'),
     h('p', {}, `選んだ ${items.length}件（${list.length}つのまとまり）のうち1つを残し、ほかを重複として扱う。`),
@@ -719,7 +782,7 @@ function askMerge(items) {
       : '重複のファイルは削除せず重複置き場へ移す（保存期間を過ぎたら削除）。それまでは「集約を取り消す」で戻せる。'),
     h('div', {}, '残す録音:'),
     radios.map((r) => h('label', { class: 'row' }, r.el, r.label)),
-    h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+    h('div', { class: 'row' }, ok, dismissButton()));
 }
 
 // 連結（history.concat）。集約（同じ内容の重複を1つにまとめる）とは別の操作で、別の部分の録音を
@@ -734,11 +797,10 @@ function quarantineNote(p) {
 
 async function askConcat(items) {
   const p = await api('/api/history/concat/preview', { method: 'POST', body: { ids: items.map((x) => x.id) } });
-  const ok = h('button', { class: 'primary' }, `${p.order.length}件を連結する`);
-  ok.onclick = busy(ok, async () => {
+  const ok = opButton('concat', ['concat', ...recTargets(items)], `${p.order.length}件を連結する`, async (btn) => {
     const r = await api('/api/history/concat', { method: 'POST', body: { ids: items.map((x) => x.id) } });
-    closeModal(); toast(`${r.concat.sources.length}件を連結した（履歴 #${r.id}）`); render();
-  });
+    closeModal(btn); toast(`${r.concat.sources.length}件を連結した（履歴 #${r.id}）`);
+  }, { class: 'primary', refresh: true });
   const t = p.tags || {};
   openModal(
     h('h2', {}, '選んだ録音を連結する'),
@@ -753,24 +815,24 @@ async function askConcat(items) {
       h('li', {}, p.method === 'copy' ? `形式: ${fmtLabel(p.format)}（そのままつなぐ）` : `形式が違うので、先頭の録音の形式（${fmtLabel(p.format)}）に揃えて再エンコードする（時間がかかる）`)),
     h('p', { class: 'muted' }, quarantineNote(p)),
     h('p', { class: 'muted' }, '録音履歴には連結した1件だけを出す。失敗したら元のファイル・履歴は変えない。'),
-    h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
+    h('div', { class: 'row' }, ok, dismissButton()));
 }
 
 function concatInfo(x) {
   const c = x.concat || {};
   if (!c.sources || !c.sources.length) return null;
   const u = (x.join || {}).undo || {};
-  const undo = h('button', {}, '連結を取り消す');
-  undo.onclick = () => {
-    const ok = h('button', { class: 'primary' }, '取り消す');
-    ok.onclick = busy(ok, async () => { await api(`/api/history/${x.id}/undo-concat`, { method: 'POST' }); closeModal(); toast('連結を取り消した'); render(); });
+  const undo = opButton('undo-concat', recTargets([x]), '連結を取り消す', () => {
+    const ok = opButton('undo-concat', recTargets([x]), '取り消す', async (btn) => {
+      await api(`/api/history/${x.id}/undo-concat`, { method: 'POST' }); closeModal(btn); toast('連結を取り消した');
+    }, { class: 'primary', refresh: true });
     openModal(h('h2', {}, '連結を取り消す'),
       h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
       h('div', {}, '元の録音を元の場所に戻す:'),
       h('ul', {}, c.sources.map((s) => h('li', {}, `#${s.id} ${when(s.start, s.end)} ${stationName(s.station)} ${s.title}`, h('div', { class: 'muted' }, `${s.moved_to} → ${s.filepath}`)))),
       h('p', { class: 'muted' }, `連結したファイル（${x.filepath}）は削除する。録音履歴には元の録音が戻る（もう一度連結もできる）。`),
-      h('div', { class: 'row' }, ok, h('button', { onclick: closeModal }, 'やめる')));
-  };
+      h('div', { class: 'row' }, ok, dismissButton()));
+  });
   return h('div', { class: 'card' },
     h('div', {}, badge('changed', `${c.sources.length}件を連結`), ` ${when(c.made_at)} に連結した（${CONCAT_METHOD[c.method] || c.method}）`),
     h('ol', { class: 'muted' }, c.sources.map((s) => h('li', {}, `#${s.id} ${when(s.start, s.end)} ${stationName(s.station)} ${s.title}`))),
@@ -789,21 +851,22 @@ async function viewHistory($view) {
   const list = await api(`/api/history?limit=${limit}` + (status ? `&status=${status}` : ''));
   const picked = new Set();
   const byId = new Map(list.map((x) => [x.id, x]));
-  const mergeBtn = h('button', { disabled: true, title: '同じ内容の録音のうち1つを残し、ほかを重複として重複置き場へ移す' }, '選んだ録音を同じ内容として集約');
-  const concatBtn = h('button', { disabled: true, title: '選んだ録音を開始時刻の順につないで1つのファイルにする' }, '選んだ録音を連結');
+  const chosen = () => list.filter((x) => picked.has(x.id));
+  const mergeBtn = opButton('merge', ['merge'], '選んだ録音を同じ内容として集約', () => askMerge(chosen()),
+    { title: '同じ内容の録音のうち1つを残し、ほかを重複として重複置き場へ移す', enabled: () => picked.size >= 2 && chosen().every((x) => x.mergeable) });
+  const concatBtn = opButton('concat', ['concat'], '選んだ録音を連結', () => askConcat(chosen()),
+    { title: '選んだ録音を開始時刻の順につないで1つのファイルにする', enabled: () => picked.size >= 2 && chosen().every((x) => (x.join || {}).available) });
   const count = h('span', { class: 'muted' }, '');
   const update = () => {
     const xs = [...picked].map((i) => byId.get(i));
     const noMerge = xs.filter((x) => !x.mergeable);
     const noJoin = xs.filter((x) => !(x.join || {}).available);
-    mergeBtn.disabled = picked.size < 2 || noMerge.length > 0;
-    concatBtn.disabled = picked.size < 2 || noJoin.length > 0;
+    paintOp(mergeBtn);
+    paintOp(concatBtn);
     const why = noJoin.length ? ` / 連結できない: ${noJoin.map((x) => `#${x.id}（${x.join.reason}）`).join('、')}` : '';
     const whyM = noMerge.length ? ` / 集約できない: ${noMerge.map((x) => `#${x.id}`).join('、')}` : '';
     count.textContent = picked.size ? `${picked.size}件を選択${why}${whyM}` : '集約・連結する録音を2件以上選ぶ';
   };
-  mergeBtn.onclick = () => askMerge(list.filter((x) => picked.has(x.id)));
-  concatBtn.onclick = busy(concatBtn, () => askConcat(list.filter((x) => picked.has(x.id))));
   update();
   fill($view, h('h2', {}, '録音履歴'),
     h('div', { class: 'row' }, h('select', { onchange: (e) => go(link({ status: e.target.value })) },
@@ -839,8 +902,7 @@ async function viewHistory($view) {
 async function viewStatus($view) {
   const s = await api('/api/health');
   const f = s.fetch.last || {};
-  const fetchBtn = h('button', {}, '今すぐ番組表を取得');
-  fetchBtn.onclick = busy(fetchBtn, async () => { const r = await api('/api/fetch', { method: 'POST' }); toast(r.started ? '取得を始めた（局数が多いと数分かかる）' : '取得中'); });
+  const fetchBtn = opButton('fetch', ['fetch'], '今すぐ番組表を取得', async () => { const r = await api('/api/fetch', { method: 'POST' }); toast(r.started ? '取得を始めた（局数が多いと数分かかる）' : '取得中'); });
   const errs = Object.entries(f.errors || {});
   fill($view, h('h2', {}, '状態'),
     h('div', { class: 'card' }, h('h3', {}, '番組表取得 ', badge(s.fetch.ok ? 'ok' : 'ng', s.fetch.ok ? '正常' : '要確認')),
@@ -896,19 +958,18 @@ async function viewSettings($view) {
   };
   method.onchange = sync;
   sync();
-  const save = h('button', { class: 'primary' }, '保存');
-  save.onclick = busy(save, async () => { await api('/api/settings/notify', { method: 'PUT', body: form() }); toast('保存した'); render(); });
-  const test = h('button', {}, 'テスト送信');
-  test.onclick = busy(test, async () => {
+  const target = ['settings:notify'];
+  const save = opButton('save', target, '保存', async () => {
+    await api('/api/settings/notify', { method: 'PUT', body: form() }); toast('保存した'); await refreshPage('/settings');
+  }, { class: 'primary' });
+  const test = opButton('test', ['notify-test'], 'テスト送信', async () => {
     const r = await api('/api/settings/notify/test', { method: 'POST', body: form() });
     toast(r.ok ? 'テスト通知を送った' : 'テスト通知を送れなかった: ' + r.error);
   });
-  const reset = h('button', { class: 'danger' }, 'service.yaml の値に戻す');
-  reset.disabled = !s.saved;
-  reset.onclick = busy(reset, async () => {
+  const reset = opButton('reset', target, 'service.yaml の値に戻す', async () => {
     if (!confirm('画面で保存した通知設定を消し、service.yaml の値に戻す')) return;
-    await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
-  });
+    await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); await refreshPage('/settings');
+  }, { class: 'danger', enabled: () => s.saved });
   const d = s.defaults;
   fill($view, h('h2', {}, '設定'), favoritesCard(fav), onceCard(once),
     h('div', { class: 'card' }, h('h3', {}, '通知'),
@@ -927,18 +988,17 @@ async function viewSettings($view) {
 // お気に入り局（番組表の既定表示の局）。全局リストから追加・削除し、↑↓で並べ替えて保存する（並び順が番組表の列の順）
 function favoritesCard(fav) {
   const list = [...fav.favorites];
-  const save = h('button', { class: 'primary' }, '保存');
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-  const sync = () => { save.disabled = same(list, fav.favorites); };
+  const target = ['settings:favorites'];
+  const save = opButton('save', target, '保存', async () => {
+    await api('/api/settings/favorites', { method: 'PUT', body: { favorites: list } }); toast('保存した'); await refreshPage('/settings');
+  }, { class: 'primary', enabled: () => !same(list, fav.favorites) });
+  const sync = () => paintOp(save);
   const editor = stationListEditor(list, sync, 'お気に入りなし（番組表は局一覧の最初の局を表示する）');
-  sync();
-  save.onclick = busy(save, async () => { await api('/api/settings/favorites', { method: 'PUT', body: { favorites: list } }); toast('保存した'); render(); });
-  const reset = h('button', { class: 'danger' }, 'service.yaml の値に戻す');
-  reset.disabled = !fav.saved;
-  reset.onclick = busy(reset, async () => {
+  const reset = opButton('reset', target, 'service.yaml の値に戻す', async () => {
     if (!confirm(`お気に入り局を service.yaml の値（${fav.defaults.join(', ') || 'なし'}）に戻す`)) return;
-    await api('/api/settings/favorites', { method: 'DELETE' }); toast('service.yaml の値に戻した'); render();
-  });
+    await api('/api/settings/favorites', { method: 'DELETE' }); toast('service.yaml の値に戻した'); await refreshPage('/settings');
+  }, { class: 'danger', enabled: () => fav.saved });
   return h('div', { class: 'card', id: 'favorites' }, h('h3', {}, 'お気に入り局'),
     h('p', { class: 'muted' }, '番組表で最初に表示する局。並び順が番組表の列の順になる。'),
     editor,
@@ -966,14 +1026,14 @@ function onceCard(once) {
     } catch (err) { if (my === seq) fill(example, badge('failed', 'エラー'), ' ', err.message); }
   };
   Object.values(inputs).forEach((i) => { i.oninput = preview; });
-  const save = h('button', { class: 'primary' }, '保存');
-  save.onclick = busy(save, async () => { await api('/api/settings/once', { method: 'PUT', body: { template: form() } }); toast('保存した'); render(); });
-  const reset = h('button', { class: 'danger' }, '既定値に戻す');
-  reset.disabled = !once.saved;
-  reset.onclick = busy(reset, async () => {
+  const target = ['settings:once'];
+  const save = opButton('save', target, '保存', async () => {
+    await api('/api/settings/once', { method: 'PUT', body: { template: form() } }); toast('保存した'); await refreshPage('/settings');
+  }, { class: 'primary' });
+  const reset = opButton('reset', target, '既定値に戻す', async () => {
     if (!confirm('「この回だけ録音」の保存先とタグを既定値に戻す')) return;
-    await api('/api/settings/once', { method: 'DELETE' }); toast('既定値に戻した'); render();
-  });
+    await api('/api/settings/once', { method: 'DELETE' }); toast('既定値に戻した'); await refreshPage('/settings');
+  }, { class: 'danger', enabled: () => once.saved });
   return h('div', { class: 'card' }, h('h3', {}, '「この回だけ録音」の保存先とタグ'),
     ONCE_FIELDS.map(([k, label, note]) => h('div', { class: 'row' }, h('span', { class: 'label' }, label), inputs[k], note ? h('span', { class: 'muted' }, note) : null)),
     h('div', { class: 'row' }, h('span', { class: 'label' }, 'artist'), h('span', {}, '放送ごとの出演者（固定。ルールと同じく設定しない）')),
@@ -989,9 +1049,16 @@ function loadingPage(path) {
   const tab = [...document.querySelectorAll('#nav a')].find((a) => path.startsWith(a.getAttribute('href').slice(1)));
   return [h('h2', {}, tab ? tab.textContent : ''), h('div', { class: 'loading' }, h('span', { class: 'spinner' }), '読み込み中…')];
 }
-async function render(navigated = false) {
+// 表示が最後に呼んだ描画のものになったら解決する（追い越された描画も、追い越した描画を待つ）
+let lastRender = null;
+function render(navigated = false) {
+  const mine = draw(navigated).then(() => (mine === lastRender ? undefined : lastRender));
+  lastRender = mine;
+  return mine;
+}
+async function draw(navigated) {
   const seq = ++renderSeq;
-  const path = location.hash.replace(/^#/, '').split('?')[0] || '/guide';
+  const path = currentPath();
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', path.startsWith(a.getAttribute('href').slice(1))));
   const page = h('div', {}, loadingPage(path));
   if (navigated) { fill($main, page); window.scrollTo(0, 0); }
@@ -1006,6 +1073,7 @@ async function render(navigated = false) {
     fill(page, h('div', { class: 'card' }, badge('failed', 'エラー'), ' ', e.message));
   }
   if (seq === renderSeq && page.parentNode !== $main) fill($main, page);
+  paintOps();
 }
 window.addEventListener('hashchange', () => render(true));
 render(true);

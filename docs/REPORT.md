@@ -952,7 +952,7 @@
   - 代表は局の順位だけで決めるので、短い枠の局が上位なら短い枠が代表になる。
   - 予約の局選択（ルール）は決定の範囲外なので、開始・終了の完全一致のまま。
 - テスト結果
-  - 追加: `tests_service/test_station_priority.py`（6件）、`test_recommend.py` に束ねの4件（既存2件の期待値を新しい定義に変更）、`test_ui_operations.py` に1件。
+  - 追加: `tests_service/test_station_priority.py`（5件）、`test_recommend.py` に束ねの4件（既存2件の期待値を新しい定義に変更）、`test_ui_operations.py` に1件。
   - 発展版の全テスト（4つに分けて並列に実行）: 110 passed / 79 passed / 93 passed / 画面 6 passed（計 288 passed、skip なし。画面は playwright 1.66.1 と不足ライブラリを /tmp に用意し、headless Chromium で実行）
   - ユースケース（上の画面のテストに含む）: おすすめで枠・表記の違う3局が1件、時差ネットは別に出る → 設定画面で追加・並び替え・削除して保存（確認に「採用局が変わる 1件」）→ 再起動なしで、おすすめの代表局と予約の局が変わる。
   - 現行版: `test_radiko.py` 44 passed。`test_rec_radiko_pg.py` は設定ファイルの実物が要るので、サンプル設定を置いた一時コピーで `test_radiko.py` と合わせて 45 passed。現行版のファイルはブランチ起点 199bffc から差分なし。

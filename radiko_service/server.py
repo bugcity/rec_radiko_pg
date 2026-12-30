@@ -125,7 +125,7 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         p = svc.program(_key(station, start, end))
         if p is None:
             raise NotFound('番組表にない放送')
-        d = svc._with_reservation([p])[0]
+        d = svc.program_dicts([p])[0]
         d['desc_text'] = strip_html(p.desc)
         d['info_text'] = strip_html(p.info)
         st = {s['id']: s for s in svc.db.stations()}.get(p.station, {})

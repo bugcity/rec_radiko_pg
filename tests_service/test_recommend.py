@@ -223,7 +223,7 @@ def test_bundle_uses_same_broadcast_and_keeps_time_shifted_apart(tmp_path):
     # RNB・SBC の 01:00-04:30 は Part2・Part3 の両方と重なる。先に始まる Part2 に束ね、2回は出さない
     assert recs(svc) == [('LFR', T0, []), ('LFR', T1, ['BSN', 'BSS', 'RNB', 'SBC']), ('LFR', T3, ['BSN', 'BSS']),
                          ('HBC', D + '220000', [])]
-    assert {'station': 'RNB', 'start': T1, 'end': T45} in r[1]['other_stations']
+    assert {'station': 'RNB', 'start': T1, 'end': T45, 'recordable': True} in r[1]['other_stations']
 
 
 def test_reserving_representative_hides_exactly_its_bundle(tmp_path):

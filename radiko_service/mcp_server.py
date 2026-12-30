@@ -179,10 +179,11 @@ def build(client: httpx.Client | None = None) -> MCPServer:
     def recommendations(limit: int = 20) -> list[dict]:
         """録音履歴からのおすすめ。各提案の reason と evidence（元にした録音履歴）を利用者に必ず添える。
         提案は放送回の単位。同じ放送回が複数局にあれば代表局の program と、ほかの局（other_stations）を返す。
-        予約済みの放送回（どれかの局で予約済み）は出ない。"""
+        program の項目は search_programs と同じ。recordable は今から録音できるか（other_stations にも付く）。
+        予約済みの放送回（どれかの局で予約済み）は出ない（取り消した予約は reservation に cancelled と出る）。"""
         res = api('GET', '/api/recommendations', params={'limit': limit})
         return [{'kind': r['kind'], 'reason': r['reason'], 'evidence': r['evidence'],
-                 'program': _brief_program({**r['program'], 'reservation': None}),
+                 'program': _brief_program(r['program']),
                  'other_stations': r['other_stations']} for r in res]
 
     return mcp

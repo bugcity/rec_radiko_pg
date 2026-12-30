@@ -58,8 +58,12 @@ class Settings:
         """再試行の締め切り（タイムフリー聴取期限 - 余裕）。"""
         return parse_time(start) + timedelta(days=self.timefree_days) - timedelta(minutes=self.deadline_margin_minutes)
 
+    def recordable(self, start: str, now: datetime) -> bool:
+        """start に始まる放送を今から録音できるか（締め切り前か）。"""
+        return self.deadline(start) > now
+
     def recordable_after(self, now: datetime) -> str:
-        """締め切り前の放送の開始の下限（これより後に始まる放送は deadline(start) > now）。
+        """締め切り前の放送の開始の下限（これより後に始まる放送は recordable）。
 
         時刻は固定長の文字列なので、比較は文字列のままでよい（放送ごとに時刻を解析しない）。
         """

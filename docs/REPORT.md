@@ -1028,3 +1028,23 @@
 - 残件
   - LXC 124 への反映と実際の録音での確認（指示側で行う）。`service.yaml` の変更は要らない（閾値を変えるときだけ `vacuum_free_ratio` を足す）。
   - `main` へのマージは PR 経由。
+
+## 2026-12-31 依頼: MCP の recommendations が KeyError: 'recordable' で失敗する
+
+- 原因: おすすめだけが `Program.to_dict()` をそのまま返し、番組検索が付ける `recordable` を持っていなかった。それまでの MCP のテストは、おすすめが空の場合しか呼んでいなかった。
+- やったこと
+  - 番組を返す API（番組表・検索・番組の詳細・おすすめ）を `Service.program_dicts`（旧 `_with_reservation`）にそろえた。おすすめの `program` は検索と同じ項目・同じ値になる。`other_stations` にも `recordable` を付けた。
+  - 「今から録音できるか」の判定を `Settings.recordable` にまとめ、番組の `recordable`・「この回だけ」の受付・再録音の可否で使う。ルールの一致で使う `recordable_after` は速さのための同じ意味の比較なので残し、境界で一致することをテストした。
+  - MCP がおすすめの予約状態を常に null に上書きしていたのをやめた。取り消した予約のある放送は `reservation.state` が `cancelled` と出る。
+- MCP の全ツールの洗い出し（API が保証し、MCP は補わない定義にした）
+  - 項目を直接読む: `search_programs`・`recommendations`（番組）、`list_upcoming`・`add_rule`・`update_rule`・`reserve_once`（予約予定、予約、ルールの `id`）。欠けていたのはおすすめの `recordable` だけ。
+  - 応答をそのまま返す: `dry_run_rule`・`list_rules`・`remove_rule`・`cancel_reservation`・`recording_history`。
+- テスト結果
+  - 追加: `tests_service/test_mcp_contract.py`（4件）。実データ相当の番組表（新春特番、局ごとに枠と表記が違う）で、おすすめの取得から予約まで、番組を返す API の一致、締め切りの境界、全11ツールを束ね・連結・残す範囲・写し・取消・失敗のある状態で呼ぶ。修正前のコードでは4件とも失敗する。
+  - `test_recommend.py` の `other_stations` の期待値を1か所変えた（`recordable` が増えたため）。
+  - 発展版の全テスト（6つに分けて並列に実行）: 27 passed / 43 passed / 39 passed / 49 passed / 211 passed / 画面 11 passed（計 380 passed、skip なし。画面は headless Chromium）。局の検索の JS テスト 11 pass。
+  - 現行版: サンプル設定を置いた一時コピーで `test_radiko.py` と `test_rec_radiko_pg.py` 45 passed。現行版のファイルは 199bffc から差分なし。
+  - MCP の呼び出しはプロセス内（MCP サーバーの `call_tool` → HTTP API のテストクライアント）。stdio での接続と LXC 124 の実データでは確認していない。
+- 残件
+  - LXC 124 への反映と、MCP からの `recommendations` の確認（指示側で行う）。API 側の修正なので、サービスの更新と再起動が要る。
+  - `main` へのマージは PR 経由。

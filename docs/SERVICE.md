@@ -61,6 +61,10 @@ CLI:
 
 `api_token` を設定しているなら `env` に `API_TOKEN` を足す。手順は `skills/rec-radiko/SKILL.md`。
 
+MCP が読む項目は API が保証し、MCP 側では補わない（欠けた項目を黙って空にしない）。番組を返す API（番組表・検索・番組の詳細・おすすめの `program`）は
+すべて `Service.program_dicts` で作り、`recordable`（今から録音できるか）と予約状態を同じ定義で付ける。おすすめの `other_stations` は局・開始・終了と `recordable`。
+MCP サーバーとサービスは同じ版で動かす（サービスが古いと、新しい項目がなくツールが失敗する）。
+
 ## お気に入り局
 
 - 番組表の既定表示（局を指定しないで開いたとき・「お気に入りに戻す」）の局と列の順。

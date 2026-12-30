@@ -145,7 +145,7 @@ class Service:
         day = datetime.strptime(date, '%Y%m%d') + timedelta(hours=5)
         lo, hi = day.strftime(TIME_FMT), (day + timedelta(days=1)).strftime(TIME_FMT)
         progs = self.store.select('WHERE station = ? AND end > ? AND start < ?', (station, lo, hi))
-        return self._with_reservation(progs)
+        return self.program_dicts(progs)
 
     def search(self, query: str = '', fields: list[str] | None = None, stations: list[str] | None = None,
                condition: dict | None = None, limit: int = 200) -> list[dict]:
@@ -164,12 +164,17 @@ class Service:
                if p.end > window and (not stations or p.station in stations)
                and (cond is None or conditions.evaluate(cond, p.field))]
         out.sort(key=lambda p: (p.end <= now, p.start, p.station))
-        return self._with_reservation(out[:limit])
+        return self.program_dicts(out[:limit])
 
     def _window_start(self) -> str:
         return (self.now() - timedelta(days=self.cfg.recording.timefree_days)).strftime(TIME_FMT)
 
-    def _with_reservation(self, progs: list[Program]) -> list[dict]:
+    def program_dicts(self, progs: list[Program]) -> list[dict]:
+        """API で返す番組。番組表の項目に recordable（今から録音できるか）と予約状態を付ける。
+
+        番組を返す API（番組表・検索・番組の詳細・おすすめ）はすべてこれで作るので、項目は同じになる。
+        """
+        now = self.now()
         all_res = self.db.reservations()
         res = {r.key: r for r in all_res}
         # 束ねた元の放送 → 代わりに録る予約（取消・失敗確定は代わりにならないので除く）
@@ -180,7 +185,7 @@ class Service:
         for p in progs:
             d = p.to_dict()
             r = res.get(p.key)
-            d['recordable'] = self.settings.deadline(p.start) > self.now()
+            d['recordable'] = self.settings.recordable(p.start, now)
             d['reservation'] = None if r is None else {
                 'id': r.id, 'state': r.state, 'adopted_rule_id': r.adopted_rule_id,
                 'adopted_rule_name': self._reservation_rule(r, names)['name'],
@@ -552,10 +557,14 @@ class Service:
             found = next(((p, s) for p in progs if (s := suggest(p)) is not None), None)
             if found is None:
                 continue
-            out.append({**found[1], 'program': progs[0].to_dict(),
-                        'other_stations': [key_dict(p.key) for p in progs[1:]]})
+            out.append((found[1], progs))
         order = {'special': 0, 'performer': 1, 'genre_new': 2}
-        return sorted(out, key=lambda x: (order[x['kind']], x['program']['start']))[:limit]
+        out = sorted(out, key=lambda x: (order[x[0]['kind']], x[1][0].start))[:limit]
+        dicts = {(d['station'], d['start'], d['end']): d for d in self.program_dicts([p for _, ps in out for p in ps])}
+        # ほかの局・枠は放送の指定（局・開始・終了）と recordable だけを返す
+        return [{**found, 'program': dicts[ps[0].key],
+                 'other_stations': [{k: dicts[p.key][k] for k in ('station', 'start', 'end', 'recordable')}
+                                    for p in ps[1:]]} for found, ps in out]
 
     # ================= 予約 =================
 
@@ -565,7 +574,7 @@ class Service:
             p = self.program(key)
             if p is None:
                 raise NotFound('番組表にない放送')
-            if self.settings.deadline(p.start) <= self.now():
+            if not self.settings.recordable(p.start, self.now()):
                 raise Invalid('タイムフリーの期限を過ぎている')
             res = self.db.reservation_by_key(key)
             if res is not None and res.state != RES_CANCELLED:
@@ -918,7 +927,7 @@ class Service:
             out['record_at'] = max(self.settings.record_at(r.end).strftime(TIME_FMT) for r in open_)
             out['next_attempt_at'] = max(r.next_attempt_at for r in open_)
             return out
-        if deadline <= now:
+        if not self.settings.recordable(h['start'], now):
             out['reason'] = 'タイムフリーの聴取期限を過ぎた'
             return out
         out['available'] = True

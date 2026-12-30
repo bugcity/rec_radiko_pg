@@ -212,8 +212,11 @@ def test_reservation_rule_and_settings_buttons_run_once(ui):
     assert [x.split('?')[0] for x in ui.take()] == [f'DELETE /api/rules/{new}'] and len(svc.db.rules()) == n
     # 設定・番組表の取得
     ui.open('#/settings')
-    for i, path in ((0, 'favorites'), (1, 'station-priority'), (2, 'once'), (3, 'notify')):
+    for i, path in ((0, 'favorites'), (1, 'station-priority'), (2, 'recommend-exclude'), (3, 'once'), (4, 'notify')):
         card = f'#view > div > .card:nth-of-type({i + 1})'
+        if i == 2:
+            p.locator(f'{card} input').fill('出演')
+            ui.button('追加', card).click()
         if i in (0, 1):
             for b in p.locator(f'{card} .fav button.danger').all()[::-1]:   # 局一覧にない初期値を外す
                 b.click()
@@ -282,3 +285,96 @@ def test_edit_station_priority_then_recommendations_follow(prio_ui):
     first, _ = cards()
     assert re.search(r'同じ放送回: LFR .* / BSN ', first)
     assert [r.station for r in ui.svc.db.reservations()] == ['SBC']
+
+
+@pytest.fixture
+def usecase_ui(tmp_path, browser):
+    """全国37局が同じ特番を流してルールで1件に束ねる予約と、役割表記「(出演)」だけが履歴と共通する特番があるサービス。"""
+    from .helpers import make_service, prog
+    s, e = '20261231220000', '20261231233000'
+    data = {f'ST{i:02}': [prog(f'ST{i:02}', s, e, '全国ネット特番', 'ネットの人')] for i in range(38)}
+    data['LFR'] = [prog('LFR', '20270101010000', '20270101030000', '年末特番', '別人花子(出演)'),
+                   prog('LFR', '20270102010000', '20270102030000', '太郎の番組', '出演太郎(出演)')]
+    svc, clock = make_service(tmp_path, data, now='20261231024500')
+    for i, d in enumerate(('20261220010000', '20261221010000', '20261222010000')):
+        svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': d, 'end': d, 'title': f'過去の番組{"あいう"[i]}',
+                            'pfm': '次郎(出演)' if i == 2 else '出演太郎(出演)', 'rule_name': 'x', 'status': 'success', 'finished_at': d})
+    svc.add_rule(svc.rule_from_input({'name': 'ネット特番', 'bundle_overlaps': True,
+                                      'condition': {'field': 'title', 'op': 'contains', 'value': '全国ネット'}}))
+    for u in serve_ui(svc, browser):
+        u.clock = clock
+        yield u
+
+
+def test_status_shows_next_fetch(usecase_ui):
+    """未取得 → 取得中 → 次回予定と残り時間 → 予定を過ぎた、の表示。取得が終わると画面も自分で変わる。"""
+    ui, svc, p = usecase_ui, usecase_ui.svc, usecase_ui.page
+    release, weekly = threading.Event(), svc.client.weekly
+    svc.client.weekly = lambda *a: (release.wait(20), weekly(*a))[1]
+
+    def shown(now=None):
+        if now:
+            ui.clock.set(now)
+            svc.db.set_health('scheduler_heartbeat', now)
+            ui.open('#/guide')
+            ui.open('#/status')
+        return p.locator('#next-fetch').inner_text()
+    assert shown('20261231024500') == '次回予定: まもなく（まだ取得していない）'
+    ui.button('今すぐ番組表を取得').click()
+    ui.idle()
+    assert shown() == '次回予定: 取得中（12/31(木) 02:45 開始）'
+    release.set()
+    p.wait_for_function("document.querySelector('#next-fetch')?.textContent === '次回予定: 12/31(木) 08:45（あと約6時間）'")
+    assert shown('20261231064500') == '次回予定: 12/31(木) 08:45（あと約2時間）'
+    assert shown('20261231082000') == '次回予定: 12/31(木) 08:45（あと約25分）'
+    assert shown('20261231084500') == '次回予定: まもなく（予定 12/31(木) 08:45）'
+    ui.clock.set('20261231120000')   # スケジューラの最終動作が古い
+    ui.open('#/guide')
+    ui.open('#/status')
+    assert shown() == '次回予定: 未定。スケジューラが動いていない（予定 12/31(木) 08:45）'
+    assert ui.take() == ['POST /api/fetch']
+
+
+def test_register_exclude_word_then_recommendations_follow(usecase_ui):
+    """おすすめに「出演者『出演』」で出る特番が、設定画面で除外ワードを登録すると再起動なしで消え、削除すると戻る。"""
+    ui, p = usecase_ui, usecase_ui.page
+    ui.svc.fetch_programs()
+    card = '#recommend-exclude'
+
+    def cards():
+        ui.open('#/recommend')
+        return '\n'.join(p.locator('#view .card').all_inner_texts())
+    text = cards()
+    assert '年末特番' in text and '出演者「出演」を3回録音している' in text
+    ui.open('#/settings')
+    assert '除外ワードなし' in p.locator(card).inner_text() and ui.button('保存', card).is_disabled()
+    p.locator(f'{card} input').fill('出演')
+    p.locator(f'{card} input').press('Enter')
+    ui.button('保存', card).click()
+    assert ui.take() == ['PUT /api/settings/recommend-exclude']
+    assert p.locator(f'{card} .fav').count() == 1 and 'サービスに保存した値' in p.locator(card).inner_text()
+    text = cards()
+    assert '年末特番' not in text and '出演者「出演太郎」を2回録音している' in text
+    ui.open('#/settings')
+    p.locator(f'{card} .fav button.danger').click()
+    ui.button('保存', card).click()
+    ui.take()
+    assert '年末特番' in cards()
+
+
+def test_upcoming_bundle_is_closed_and_toggles(usecase_ui):
+    """「37件を束ねた」は見え、局の一覧は閉じている。押すと開き、もう一度押すと閉じる（スマホ幅でタップ）。"""
+    ui, p = usecase_ui, usecase_ui.page
+    ui.svc.fetch_programs()
+    p.set_viewport_size({'width': 390, 'height': 800})
+    ui.open('#/upcoming')
+    card = p.locator('#view .card')
+    assert card.count() == 1
+    summary, rows = card.locator('details.bundled summary'), card.locator('details.bundled li')
+    assert '37件を束ねた' in summary.inner_text() and rows.count() == 37
+    assert not rows.first.is_visible() and card.bounding_box()['height'] < 400
+    summary.click()
+    assert rows.first.is_visible() and rows.last.is_visible() and '同じ放送回' in rows.first.inner_text()
+    summary.click()
+    assert not rows.first.is_visible()
+    assert ui.take() == []

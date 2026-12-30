@@ -20,6 +20,10 @@ favorites: [LFR, TBS, QRR]
 # （初期値。Web UI の「設定」→「局の優先順位」で変えて保存するとそちらが優先される）
 station_priority: [LFR, TBS, QRR, FMT, FMJ]
 
+# おすすめの根拠に数えない語（例: [出演, ゲスト]）。出演者欄の「(出演)」のような役割表記を出演者として数えないため。
+# （初期値。Web UI の「設定」→「おすすめの除外ワード」で変えて保存するとそちらが優先される）
+recommend_exclude_words: []
+
 # 連結キー・番組キーを作るとき末尾から除く正規表現（現行 key_strip_regex と同じ）
 key_strip_regex:
   - 第?\d+回$

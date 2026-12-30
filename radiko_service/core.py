@@ -23,7 +23,7 @@ from . import notifier as notify_mod
 from .notifier import FAILURE, SUCCESS, Notifier
 from .programs import ProgramStore
 from .radiko_api import RadikoClient
-from .text import series_key as make_series_key, split_performers, title_key as make_title_key
+from .text import normalize, series_key as make_series_key, split_performers, title_key as make_title_key
 from .recorder import Recorder, RecordError
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,8 @@ class Service:
         )
         # ルール変更と予約生成を直列にする
         self.lock = threading.RLock()
+        # 実行中の番組表取得の開始時刻（定期と手動が重なれば複数）。このプロセスの状態なので DB には置かない
+        self._fetching: list[str] = []
         self.deduper = Deduper(self)
         self.concatenator = Concatenator(self)
 
@@ -82,16 +84,20 @@ class Service:
     def fetch_programs(self, stations: list[str] | None = None, sleep: Callable[[float], None] = time.sleep) -> dict:
         """番組表を取得して保存し、予約を作り直す。局ごとの失敗は他局を止めない。"""
         started = self.now_str()
-        got = self.store.fetch(stations, sleep)
-        ok, errors = got['ok'], got['errors']
-        result = {'started_at': started, 'finished_at': self.now_str(), 'stations': got['stations'],
-                  'ok': ok, 'errors': errors}
-        self.db.set_health('fetch', result)
-        if ok:
-            self.db.set_health('fetch_last_success', result['finished_at'])
-        self._notify_fetch_errors(errors)
-        self.regenerate()
-        return result
+        self._fetching.append(started)
+        try:
+            got = self.store.fetch(stations, sleep)
+            ok, errors = got['ok'], got['errors']
+            result = {'started_at': started, 'finished_at': self.now_str(), 'stations': got['stations'],
+                      'ok': ok, 'errors': errors}
+            self.db.set_health('fetch', result)
+            if ok:
+                self.db.set_health('fetch_last_success', result['finished_at'])
+            self._notify_fetch_errors(errors)
+            self.regenerate()
+            return result
+        finally:
+            self._fetching.remove(started)
 
     def _notify_fetch_errors(self, errors: dict[str, str]) -> None:
         """取得エラーの局の顔ぶれが変わったときだけ通知する（毎回は送らない）。"""
@@ -104,8 +110,31 @@ class Service:
             self.db.set_health('fetch_error_notified', cur)
 
     def fetch_due(self) -> bool:
-        last = (self.db.health().get('fetch') or {}).get('finished_at')
-        return not last or parse_time(last) <= self.now() - timedelta(minutes=self.cfg.fetch.interval_minutes)
+        at = self._next_fetch_at(self.db.health())
+        return at is None or at <= self.now()
+
+    def _next_fetch_at(self, health: dict) -> datetime | None:
+        """次に定期取得する時刻 = 前回の取得（成否を問わない）の終了 + 間隔。取得したことがなければ None（すぐ取得する）。"""
+        last = (health.get('fetch') or {}).get('finished_at')
+        return parse_time(last) + timedelta(minutes=self.cfg.fetch.interval_minutes) if last else None
+
+    def _next_fetch(self, health: dict, now: datetime, sched_ok: bool, recording: bool) -> dict:
+        """次回の番組表取得の予定（状態画面用）。定期取得の判定（fetch_due）と同じ時刻から決める。
+
+        state: running=取得中（started_at から） / scheduled=at に取得する / due=予定を過ぎていて次の確認で取得する /
+        waiting=録音中（録音と取得は同じスケジューラが順に行うので、録音が終わってから） / stopped=スケジューラが動いていない
+        """
+        at = self._next_fetch_at(health)
+        running = min(self._fetching, default=None)
+        if running:
+            state = 'running'
+        elif not sched_ok:
+            state = 'stopped'
+        elif at is not None and at > now:
+            state = 'scheduled'
+        else:
+            state = 'waiting' if recording else 'due'
+        return {'state': state, 'at': at.strftime(TIME_FMT) if at else None, 'started_at': running}
 
     def program(self, key: BroadcastKey) -> Program | None:
         return self.store.get(key)
@@ -449,20 +478,24 @@ class Service:
           束ねるので、代表を予約すると束ねたものはすべて予約済みになる。
         - 時間の重ならない時差ネットは別の放送として出す。
         内容による集約で重複とした録音は、同じ録音を2回数えないよう根拠から除く。
+        除外ワード（recommend_exclude_words）と表記差を除いて同じ語は、出演者・ジャンルとして数えない。
         """
         hist = [h for h in self.db.history(limit=100000, status='success')
                 if h['dedupe'].get('state') not in (MERGED, DUPLICATE)]
         if not hist:
             return []
+        excluded = {normalize(w) for w in self.recommend_exclude_words}
         perf: dict[str, list[dict]] = {}
         genres: dict[str, list[dict]] = {}
         recorded_series = set()
         for h in hist:
             recorded_series.add(make_series_key(h['title'], self.cfg.key_strip_regex))
             for name in split_performers(h['pfm']):
-                perf.setdefault(name, []).append(h)
+                if normalize(name) not in excluded:
+                    perf.setdefault(name, []).append(h)
             for g in [x.strip() for x in (h.get('genre') or '').split('/') if x.strip()]:
-                genres.setdefault(g, []).append(h)
+                if normalize(g) not in excluded:
+                    genres.setdefault(g, []).append(h)
         frequent = {k: v for k, v in perf.items() if len(v) >= 2}
         top_genres = {k: v for k, v in sorted(genres.items(), key=lambda kv: -len(kv[1]))[:3] if len(v) >= 2}
         # 予約済みの放送（予約した放送と、その予約が代わりに録る束ねた元）。
@@ -1016,6 +1049,42 @@ class Service:
         self.settings.station_priority = self.station_priority
         self.regenerate()
 
+    # ---- おすすめの除外ワード ----
+    # おすすめの根拠として数えない語（出演者欄の「(出演)」のような役割表記など）。保存の作法はお気に入り局と同じ。
+    # おすすめは呼ばれるたびにここを読むので、保存すると再起動なしで反映される。番組の表示・検索・予約には使わない。
+    @property
+    def recommend_exclude_words(self) -> list[str]:
+        saved = self.db.setting('recommend_exclude_words')
+        return list(saved) if saved is not None else list(self.cfg.recommend_exclude_words)
+
+    def recommend_exclude_settings(self) -> dict:
+        """おすすめの除外ワードの設定。defaults は service.yaml の値、saved は画面で保存した値を使っているか。"""
+        return {'words': self.recommend_exclude_words, 'defaults': list(self.cfg.recommend_exclude_words),
+                'saved': self.db.setting('recommend_exclude_words') is not None}
+
+    def update_recommend_exclude(self, data) -> dict:
+        """除外ワードを保存する。文字列のリスト（表記差を除いて重複なし。空でもよい）。"""
+        if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+            raise Invalid('words は文字列のリスト')
+        words = [x.strip() for x in data]
+        seen: dict[str, str] = {}
+        for w in words:
+            key = normalize(w)
+            if not key:
+                raise Invalid(f'文字のない除外ワードは登録できない: 「{w}」')
+            if key in seen:
+                raise Invalid(f'同じ除外ワードが2回ある: 「{seen[key]}」と「{w}」')
+            seen[key] = w
+        with self.lock:
+            self.db.set_setting('recommend_exclude_words', words)
+        return self.recommend_exclude_settings()
+
+    def reset_recommend_exclude(self) -> dict:
+        """保存した除外ワードを消して service.yaml の値に戻す。"""
+        with self.lock:
+            self.db.set_setting('recommend_exclude_words', None)
+        return self.recommend_exclude_settings()
+
     # ---- 通知 ----
     def _notify(self, event: str, subject: str, body: str) -> None:
         if notify_mod.wants(self.cfg.notify, event):
@@ -1154,7 +1223,8 @@ class Service:
                 stale.append({'id': rule.id, 'name': rule.name, 'last_recorded_at': last_rec[rule.id]})
         return {
             'now': now.strftime(TIME_FMT),
-            'fetch': {'ok': fetch_ok, 'last_success': last, 'last': h.get('fetch')},
+            'fetch': {'ok': fetch_ok, 'last_success': last, 'last': h.get('fetch'),
+                      'next': self._next_fetch(h, now, sched_ok, bool(recording))},
             'scheduler': {'ok': sched_ok, 'heartbeat': beat, 'last_error': h.get('scheduler_error')},
             'regenerate': h.get('regenerate'),
             'reservations': counts,

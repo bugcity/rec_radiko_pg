@@ -59,6 +59,7 @@ textarea { width:100%; font-family:ui-monospace, monospace; font-size:13px; }
 @media (max-width: 800px) { .editor { grid-template-columns: 1fr; } .col { flex-basis:85vw; } main { padding:8px; } }
 table { border-collapse:collapse; width:100%; }
 td, th { border-bottom:1px solid var(--line); padding:6px; text-align:left; font-size:14px; vertical-align:top; }
+.bundled summary { cursor:pointer; padding:4px 0; }
 .bundled ul { margin:2px 0 0 0; padding-left:18px; }
 .loading { display:flex; align-items:center; gap:8px; color:var(--muted); padding:16px 4px; }
 .spinner { width:16px; height:16px; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }

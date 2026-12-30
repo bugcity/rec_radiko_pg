@@ -103,6 +103,7 @@ class Config:
     favorites: list[str] = field(default_factory=list)
     key_strip_regex: list[str] = field(default_factory=lambda: list(DEFAULT_KEY_STRIP_REGEX))
     station_priority: list[str] = field(default_factory=lambda: list(DEFAULT_STATION_PRIORITY))
+    recommend_exclude_words: list[str] = field(default_factory=list)
     title_replace: dict[str, str] = field(default_factory=dict)
     fetch: FetchConfig = field(default_factory=FetchConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
@@ -161,6 +162,9 @@ def load(path: Path | None = None, env: dict | None = None) -> Config:
 def validate(cfg: Config) -> None:
     if not isinstance(cfg.station_priority, list) or not all(isinstance(x, str) for x in cfg.station_priority):
         raise ValueError('station_priority は局コードのリスト')
+    words = cfg.recommend_exclude_words
+    if not isinstance(words, list) or not all(isinstance(x, str) for x in words):
+        raise ValueError('recommend_exclude_words は文字列のリスト')
     for pattern in cfg.key_strip_regex:
         re.compile(pattern)
     if cfg.notify.method not in ('none', 'email', 'slack'):

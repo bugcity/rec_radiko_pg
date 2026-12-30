@@ -64,10 +64,10 @@ function stamp(d) {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}00`;
 }
 const BUNDLE_JA = { same_episode: '同じ放送回', overlap: '時間が重なる' };
-// 束ねた元の一覧（1つの録音で代わりに録る放送）
+// 束ねた元の一覧（1つの録音で代わりに録る放送）。件数だけを見せ、内訳は押すと開く（全国ネットでは数十件になる）
 function bundledList(list, label) {
   if (!list || !list.length) return null;
-  return h('div', { class: 'muted bundled' }, badge('bundled', `${list.length}件を束ねた`), ` ${label || 'この録音1件で次の放送の分も録る'}:`,
+  return h('details', { class: 'muted bundled' }, h('summary', {}, badge('bundled', `${list.length}件を束ねた`), ` ${label || 'この録音1件で次の放送の分も録る'}`),
     h('ul', {}, list.map((b) => h('li', {}, `${when(b.start, b.end)} ${stationName(b.station)} ${b.title}`, h('span', { class: 'muted' }, `（${BUNDLE_JA[b.reason] || b.reason}）`)))));
 }
 function bundledInto(b) {
@@ -899,14 +899,32 @@ async function viewHistory($view) {
 }
 
 // ---------- 状態 ----------
+// 時刻までの残り（now・at はどちらもサーバーの時刻）
+function remaining(now, at) {
+  const min = Math.max(1, Math.round((dt(at) - dt(now)) / 60000));
+  return min < 60 ? `あと約${min}分` : `あと約${Math.round(min / 60)}時間`;
+}
+// 次回の番組表取得。状態の判定はサーバー（/api/health の fetch.next）が行い、ここは言葉にするだけ
+function nextFetch(s) {
+  const n = s.fetch.next;
+  const was = n.at ? `（予定 ${when(n.at)}）` : '（まだ取得していない）';
+  return {
+    running: () => `取得中（${when(n.started_at)} 開始）`,
+    scheduled: () => `${when(n.at)}（${remaining(s.now, n.at)}）`,
+    due: () => `まもなく${was}`,
+    waiting: () => `録音が終わり次第${was}`,
+    stopped: () => `未定。スケジューラが動いていない${was}`,
+  }[n.state]();
+}
 async function viewStatus($view) {
   const s = await api('/api/health');
   const f = s.fetch.last || {};
-  const fetchBtn = opButton('fetch', ['fetch'], '今すぐ番組表を取得', async () => { const r = await api('/api/fetch', { method: 'POST' }); toast(r.started ? '取得を始めた（局数が多いと数分かかる）' : '取得中'); });
+  const fetchBtn = opButton('fetch', ['fetch'], '今すぐ番組表を取得', async () => { const r = await api('/api/fetch', { method: 'POST' }); toast(r.started ? '取得を始めた（局数が多いと数分かかる）' : '取得中'); }, { refresh: true });
   const errs = Object.entries(f.errors || {});
   fill($view, h('h2', {}, '状態'),
     h('div', { class: 'card' }, h('h3', {}, '番組表取得 ', badge(s.fetch.ok ? 'ok' : 'ng', s.fetch.ok ? '正常' : '要確認')),
       h('div', {}, '最終成功: ', s.fetch.last_success ? when(s.fetch.last_success) : 'なし'),
+      h('div', { id: 'next-fetch' }, '次回予定: ', nextFetch(s)),
       f.finished_at ? h('div', { class: 'muted' }, `前回: ${when(f.finished_at)} / ${f.ok}/${f.stations} 局成功`) : null,
       errs.length ? h('ul', {}, errs.map(([k, v]) => h('li', { class: 'muted' }, `${k}: ${v}`))) : null,
       h('div', {}, `保持している番組: ${s.programs}件`), h('div', { class: 'row' }, fetchBtn)),
@@ -917,6 +935,8 @@ async function viewStatus($view) {
       h('div', { class: 'row' }, Object.entries(s.reservations).map(([k, v]) => badge(k, `${STATE_JA[k]} ${v}`)))),
     s.stale_rules.length ? h('div', { class: 'card' }, h('h3', {}, '止まっているかもしれないルール'),
       s.stale_rules.map((r) => h('div', { class: 'item', onclick: () => go(`#/rules/${r.id}`) }, `${r.name}（最終録音 ${when(r.last_recorded_at)}、予約なし）`))) : null);
+  // 取得中は、この表示が残っているあいだ描き直す（終わったのに「取得中」のままにしない）
+  if (s.fetch.next.state === 'running') setTimeout(() => { if ($view.isConnected) refreshPage('/status'); }, 3000);
 }
 
 // ---------- ルーター ----------
@@ -927,7 +947,7 @@ async function viewStatus($view) {
 // ---------- 設定 ----------
 const METHOD_JA = { none: 'なし', email: 'メール', slack: 'Slack' };
 async function viewSettings($view) {
-  const [s, once, fav, prio] = await Promise.all(['notify', 'once', 'favorites', 'station-priority'].map((k) => api('/api/settings/' + k)));
+  const [s, once, fav, prio, excl] = await Promise.all(['notify', 'once', 'favorites', 'station-priority', 'recommend-exclude'].map((k) => api('/api/settings/' + k)));
   const cur = s.settings;
   const method = h('select', {}, Object.entries(METHOD_JA).map(([k, v]) => h('option', { value: k, selected: cur.method === k }, v)));
   const onSuccess = h('input', { type: 'checkbox', checked: cur.on_success });
@@ -971,7 +991,7 @@ async function viewSettings($view) {
     await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); await refreshPage('/settings');
   }, { class: 'danger', enabled: () => s.saved });
   const d = s.defaults;
-  fill($view, h('h2', {}, '設定'), favoritesCard(fav), priorityCard(prio), onceCard(once),
+  fill($view, h('h2', {}, '設定'), favoritesCard(fav), priorityCard(prio), excludeCard(excl), onceCard(once),
     h('div', { class: 'card' }, h('h3', {}, '通知'),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知方法'), method),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知する'),
@@ -1040,6 +1060,41 @@ function priorityCard(prio) {
     h('div', { class: 'row' }, save, reset),
     h('p', { class: 'muted' }, (prio.saved ? 'サービスに保存した値を使っている（再起動後も保持する）。' : 'service.yaml の値（station_priority）を使っている。') +
       `service.yaml の値: ${prio.defaults.join(', ') || 'なし'}`));
+}
+
+// おすすめの除外ワード（根拠の出演者・ジャンルとして数えない語）。追加・削除して保存する。順番に意味はない
+function excludeCard(excl) {
+  const path = '/api/settings/recommend-exclude';
+  const list = [...excl.words];
+  const target = ['settings:recommend-exclude'];
+  const save = opButton('save', target, '保存', async () => {
+    await api(path, { method: 'PUT', body: { words: list } }); toast('保存した'); await refreshPage('/settings');
+  }, { class: 'primary', enabled: () => !sameList(list, excl.words) });
+  const reset = opButton('reset', target, 'service.yaml の値に戻す', async () => {
+    if (!confirm(`おすすめの除外ワードを service.yaml の値（${excl.defaults.join(', ') || 'なし'}）に戻す`)) return;
+    await api(path, { method: 'DELETE' }); toast('service.yaml の値に戻した'); await refreshPage('/settings');
+  }, { class: 'danger', enabled: () => excl.saved });
+  const items = h('div', {});
+  const changed = () => { draw(); paintOp(save); };
+  const draw = () => fill(items, list.length ? list.map((w, i) => h('div', { class: 'row fav' }, h('span', {}, w),
+    h('button', { type: 'button', class: 'danger', onclick: () => { list.splice(i, 1); changed(); } }, '削除')))
+    : h('div', { class: 'muted' }, '除外ワードなし'));
+  draw();
+  const label = '追加するワード（例: 出演）';
+  const input = h('input', { type: 'text', size: 24, placeholder: label, 'aria-label': label });
+  const add = () => {
+    const w = input.value.trim();
+    if (!w) return;
+    if (list.includes(w)) { toast(`「${w}」は登録済み`); return; }
+    list.push(w); input.value = ''; changed();
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); add(); } });
+  return h('div', { class: 'card', id: 'recommend-exclude' }, h('h3', {}, 'おすすめの除外ワード'),
+    h('p', { class: 'muted' }, 'おすすめの根拠で、出演者・ジャンルとして数えない語。出演者欄の「(出演)」のような役割表記を登録する。語の全体が同じもの（全角半角・記号の違いは区別しない）だけを除き、「出演」で「出演太郎」は除かない。番組の表示や検索には影響しない。'),
+    h('div', { class: 'station-list' }, items, h('div', { class: 'row' }, input, h('button', { type: 'button', onclick: add }, '追加'))),
+    h('div', { class: 'row' }, save, reset),
+    h('p', { class: 'muted' }, (excl.saved ? 'サービスに保存した値を使っている（再起動後も保持する）。' : 'service.yaml の値（recommend_exclude_words）を使っている。') +
+      `service.yaml の値: ${excl.defaults.join(', ') || 'なし'}`));
 }
 
 // 「この回だけ録音」の保存先とタグ。空の項目は既定値（placeholder）。artist は放送ごとの出演者で決まる

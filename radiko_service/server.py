@@ -325,6 +325,23 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         """保存せずに、予約への影響範囲を返す。station_priority を省くと service.yaml の値に戻したときの影響。"""
         return svc.station_priority_impact(body.get('station_priority'))
 
+    @app.get('/api/settings/recommend-exclude')
+    def recommend_exclude_settings():
+        """おすすめの除外ワード（根拠の出演者・ジャンルとして数えない語）。defaults は service.yaml の値。"""
+        return svc.recommend_exclude_settings()
+
+    @app.put('/api/settings/recommend-exclude')
+    def update_recommend_exclude(body: dict = Body(...)):
+        """おすすめの除外ワードを保存し、すぐ反映する。再起動後も保持する。body は {"words": ["出演", ...]}。"""
+        if 'words' not in body:
+            raise Invalid('words が必要')
+        return svc.update_recommend_exclude(body['words'])
+
+    @app.delete('/api/settings/recommend-exclude')
+    def reset_recommend_exclude():
+        """保存したおすすめの除外ワードを消して service.yaml の値に戻す。"""
+        return svc.reset_recommend_exclude()
+
     @app.get('/api/settings/once')
     def once_template_settings():
         """「この回だけ録音」の保存先とタグ（album/title/filename/storage_dir）。空の項目は既定値。"""

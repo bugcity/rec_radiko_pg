@@ -169,7 +169,9 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         （元の録音の一覧。元のファイルは重複置き場）。join は連結に選べるか（available / reason）と、連結した録音なら取り消せるか（undo）。
         連結・取り消しは Web UI の録音履歴で行う。
         cut はルールの残す範囲への切り出しの記録: made_at があれば range（分）だけを残し、元の録音は moved_to（重複置き場）にある。
-        reason があれば切り出せずに全部残した。undone_at があれば元に戻した。元に戻す操作は Web UI の録音履歴で行う（uncut が可否）。"""
+        trim があれば利用者が録音履歴のトリムで範囲を決め直した（start / end は元の録音の先頭からの秒。今の範囲は range でなくこちら）。
+        reason があれば切り出せずに全部残した。undone_at があれば元に戻した。original は元の録音がまだあるか（available / path / reason）。
+        トリム・元に戻す・元の録音の再生は Web UI の録音履歴で行う（trim / uncut が可否）。"""
         params = {'limit': limit} | ({'status': status} if status else {}) | ({'rule_id': rule_id} if rule_id else {})
         return api('GET', '/api/history', params=params)
 

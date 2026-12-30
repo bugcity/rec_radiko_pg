@@ -93,6 +93,7 @@ class ServerConfig:
 @dataclass
 class Config:
     db_path: Path = Path('./service_data/service.db')
+    vacuum_free_ratio: float = 0.25        # 履歴の整理のとき、DB の空きページの割合がこれを超えていたら VACUUM する
     storage_dir: Path = Path('./storage')
     tmp_dir: Path = Path('./service_data/tmp')
     rec_radiko_ts_sh: Path = Path('../rec_radiko_ts/rec_radiko_ts.sh')
@@ -169,6 +170,9 @@ def validate(cfg: Config) -> None:
         re.compile(pattern)
     if cfg.notify.method not in ('none', 'email', 'slack'):
         raise ValueError(f'notify.method は none / email / slack: {cfg.notify.method}')
+    r = cfg.vacuum_free_ratio
+    if isinstance(r, bool) or not isinstance(r, (int, float)) or not 0 < r <= 1:
+        raise ValueError('vacuum_free_ratio は 0 より大きく 1 以下（1 なら VACUUM しない）')
     if cfg.history.retention_days < 1:
         raise ValueError('history.retention_days は 1 以上')
     if cfg.dedupe.action not in ('move', 'report'):

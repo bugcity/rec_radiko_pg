@@ -245,6 +245,10 @@ class Concatenator:
         with self.join_lock:
             return self._join(ids)
 
+    def _files(self, plan: dict) -> list[tuple]:
+        """つなぐファイルとその中身（切り出し・トリムで、同じ場所のまま中身が変わる）。"""
+        return [(o['id'], o['filepath'], self.svc.db.history_entry(o['id'])['cut']) for o in plan['order']]
+
     def _join(self, ids: list[int]) -> dict:
         svc = self.svc
         with svc.lock:
@@ -252,6 +256,7 @@ class Concatenator:
             if done is not None:
                 return done
             plan = self.plan(ids)
+            before = self._files(plan)
         tmp = Path(svc.cfg.tmp_dir)
         tmp.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix='concat_', dir=tmp))
@@ -259,8 +264,7 @@ class Concatenator:
             # 作るあいだは止めない（再エンコードは時間がかかる）。入れ替えの前に同じ計画のままか確かめる
             out = self._build(plan, work)
             with svc.lock:
-                now = self.plan(ids)
-                if [(o['id'], o['filepath']) for o in now['order']] != [(o['id'], o['filepath']) for o in plan['order']]:
+                if self._files(self.plan(ids)) != before:
                     raise ConcatError('連結しているあいだに録音が変わった。もう一度選ぶ')
                 return self._commit(plan, out)
         finally:

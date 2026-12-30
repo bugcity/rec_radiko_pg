@@ -433,3 +433,122 @@ def test_keep_range_edit_record_and_undo(tmp_path, audio, browser):  # noqa: F81
         ui.button('確定して変更').click()
         p.wait_for_selector('h2:text-is("ルール")')
         assert svc.get_rule(rid).keep_range is None
+
+
+def test_trim_from_history(tmp_path, audio, browser):  # noqa: F811
+    """履歴でオリジナル版を聞く → トリム画面を開く → 聞きながら範囲を決める → 適用で切り出し版が変わり、オリジナルも聞ける → 元に戻すとボタンが消える。"""
+    from pathlib import Path
+    from .test_concat import digest, length
+    from .test_cut import offset_in, quarantined, record_lfr, sec
+    svc, _, rec = record_lfr(tmp_path, audio, sec(10, 40))
+    [orig] = quarantined(svc)
+    before, url = digest(orig), f'/api/history/{rec["id"]}'
+    for ui in serve_ui(svc, browser):
+        p = ui.page
+        p.set_viewport_size({'width': 390, 'height': 800})
+        a, m = "document.querySelector('#view audio')", "document.querySelector('#modal-body audio')"
+
+        def playing(el, seconds):
+            """el が実際に鳴っていて、長さが seconds。"""
+            p.wait_for_function(f'{el} && !{el}.paused && {el}.currentTime > 0.1')
+            assert p.evaluate(f'{el}.duration') == pytest.approx(seconds, abs=0.5)
+        ui.open('#/history')
+        # 切り出し版とオリジナル版を聞き分ける。プレーヤーは1つ
+        ui.button('再生').click()
+        playing(a, 30)
+        ui.button('オリジナル版再生').click()
+        playing(a, 75)
+        assert p.locator('#view audio').count() == 1 and '再生中: オリジナル版' in p.locator('#view').inner_text()
+
+        # 今の範囲（10〜40秒）で開く。見せるのは範囲の前後だけで、全体にも広げられる。一覧の再生は止まる
+        ui.button('トリム').click()
+        p.wait_for_selector('#trim-pos')
+        start, end = p.locator('input[name=trim_start]'), p.locator('input[name=trim_end]')
+        assert (start.input_value(), end.input_value()) == ('0:10.0', '0:40.0') and p.evaluate(f'{a}.paused')
+        p.wait_for_function(f'{m}.readyState >= 1')
+        bounds = lambda: [float(p.locator('#trim-seek').get_attribute(k)) for k in ('min', 'max')]  # noqa: E731
+        assert bounds() == [0, 70] and p.locator('#trim-pos').inner_text() == '0:10.0'
+        ui.button('全体を表示', '#modal-body').click()
+        assert bounds() == [0, pytest.approx(75, abs=0.5)]
+        assert p.evaluate("document.getElementById('modal-body').scrollWidth <= document.getElementById('modal-body').clientWidth")
+
+        # 終了の直前を聞くと、終了の位置で止まる
+        ui.button('終了の直前', '#modal-body').click()
+        playing(m, 75)
+        assert p.evaluate(f'{m}.currentTime') == pytest.approx(35, abs=1.5)
+        p.wait_for_function(f'{m}.paused')
+        assert p.evaluate(f'{m}.currentTime') == pytest.approx(40, abs=0.05)
+        # 再生しながら、いまの位置を終了に設定する（範囲の外へ広げる）
+        p.locator('#trim-play').click()
+        p.wait_for_function(f'{m}.currentTime > 41')
+        ui.button('現在位置を終了に設定', '#modal-body').click()
+        p.locator('#trim-play').click()
+        p.wait_for_function(f'{m}.paused')
+        assert 41 <= float(end.input_value().split(':')[1]) < 43
+        # つまみで動かした位置を開始に設定し、0.1秒・1秒ずつ詰める
+        p.locator('#trim-seek').evaluate("(e) => { e.value = 8; e.dispatchEvent(new Event('input')); }")
+        assert p.locator('#trim-pos').inner_text() == '0:08.0'
+        ui.button('現在位置を開始に設定', '#modal-body').click()
+        p.locator('[data-nudge="start-1"]').click()
+        for _ in range(3):
+            p.locator('[data-nudge="start+0.1"]').click()
+        assert start.input_value() == '0:07.3'
+        # 数値でも入れられる。読めない値・逆の範囲・長さを超える範囲では適用できない
+        apply = ui.button('この範囲で切り出す', '#modal-body')
+        for bad in ('abc', '0:05', '9:00', '0:75', ''):
+            end.fill(bad)
+            assert apply.is_disabled() and p.locator('.trim-bad').count() == 1
+        end.fill('42.5')
+        assert apply.is_enabled() and '残す長さ 0:35.2' in p.locator('#trim-status').inner_text()
+        end.press('Tab')
+        assert end.input_value() == '0:42.5'
+        # 枠の中から外へドラッグしても閉じない
+        box = p.locator('#trim-seek').bounding_box()
+        p.mouse.move(box['x'] + 20, box['y'] + box['height'] / 2)
+        p.mouse.down()
+        p.mouse.move(2, box['y'])
+        p.mouse.up()
+        assert p.locator('#trim-seek').is_visible()
+        shot = tmp_path / 'trim.png'
+        p.screenshot(path=shot)
+        assert ui.posts == [] and digest(orig) == before
+        ui.hammer('この範囲で切り出す', '#modal-body')
+        assert ui.take() == [f'POST {url}/trim']
+
+        # 切り出し版が変わり（読み直した新しい音が鳴る）、オリジナルはそのまま聞ける
+        assert 'トリム 0:07.3〜0:42.5 を切り出した' in p.locator('#view').inner_text()
+        assert length(rec['filepath']) == pytest.approx(35.2, abs=0.15)
+        assert offset_in(rec['filepath'], orig, 7.3) == pytest.approx(7.3, abs=0.15) and digest(orig) == before
+        ui.button('再生').click()
+        playing(a, 35.2)
+        ui.button('オリジナル版再生').click()
+        playing(a, 75)
+        # 開き直すと今の範囲。やめると何も変わらず、音も止まる
+        ui.button('トリム').click()
+        p.wait_for_selector('#trim-pos')
+        assert (start.input_value(), end.input_value()) == ('0:07.3', '0:42.5')
+        p.evaluate(f'window.kept = {m}')
+        ui.button('開始から', '#modal-body').click()
+        p.wait_for_function('!kept.paused')
+        ui.button('やめる', '#modal-body').click()
+        assert p.evaluate('kept.paused') and ui.take() == []
+
+        # 元に戻すとオリジナル版のボタンはなくなり、全体からトリムできる
+        ui.button('切り出しを元に戻す').click()
+        ui.button('元に戻す', '#modal-body').click()
+        assert ui.take() == [f'POST {url}/undo-cut'] and ui.button('オリジナル版再生').count() == 0
+        ui.button('トリム').click()
+        p.wait_for_selector('#trim-pos')
+        assert start.input_value() == '0:00.0' and '範囲が録音の全体' in p.locator('#trim-status').inner_text()
+        assert ui.button('この範囲で切り出す', '#modal-body').is_disabled()
+        start.fill('20')
+        ui.button('この範囲で切り出す', '#modal-body').click()
+        assert ui.take() == [f'POST {url}/trim'] and length(rec['filepath']) == pytest.approx(55, abs=0.5)
+        assert ui.button('オリジナル版再生').count() == 1
+
+        # 表示した後でオリジナルが消えたら、押したときに一覧が今の状態になる
+        for f in quarantined(svc):
+            Path(f).unlink()
+        ui.button('オリジナル版再生').click()
+        p.wait_for_function("![...document.querySelectorAll('#view button')].some((b) => b.textContent === 'オリジナル版再生')")
+        assert ui.button('再生').count() == 1

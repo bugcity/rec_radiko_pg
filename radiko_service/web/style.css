@@ -40,7 +40,7 @@ textarea { width:100%; font-family:ui-monospace, monospace; font-size:13px; }
 .prog .pfm { font-size:13px; color:#444; }
 .list .item { cursor:pointer; }
 .modal { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex; align-items:flex-start; justify-content:center; padding:24px 8px; z-index:20; overflow-y:auto; }
-.modal-body { background:#fff; border-radius:10px; padding:16px; max-width:640px; width:100%; }
+.modal-body { background:#fff; border-radius:10px; padding:16px; max-width:640px; width:100%; overflow-wrap:anywhere; }
 .modal img { max-width:100%; border-radius:6px; }
 .hidden { display:none !important; }
 .toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:#333; color:#fff; padding:10px 16px; border-radius:8px; z-index:30; max-width:90vw; }
@@ -91,3 +91,11 @@ audio.player { width: 100%; max-width: 640px; }
 .station-chosen { font-weight:600; }
 .grid2 .field { display:flex; flex-direction:column; gap:4px; font-size:13px; color:#444; grid-column:1 / -1; }
 .station-list .fav { font-size:15px; color:var(--fg); }
+/* トリム */
+#trim-seek { width:100%; margin:0; padding:0; border:0; }
+.trim-bar { position:relative; height:10px; margin:10px 8px 2px; background:var(--line); border-radius:4px; overflow:hidden; }
+.trim-keep { position:absolute; top:0; bottom:0; background:var(--accent); }
+.trim-ends { justify-content:space-between; margin-top:0; }
+.trim-time { width:6.5em; text-align:center; }
+#trim-pos { min-width:5em; text-align:center; font-variant-numeric:tabular-nums; }
+.trim-bad { color:var(--ng); }

@@ -40,6 +40,12 @@ def _audio_type(path: Path) -> str:
     return _AUDIO_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
 
 
+def _audio_response(path: Path) -> FileResponse:
+    # 切り出し・トリムで中身が変わるので、古い音声を保存して使わせない（ETag は大きさと時刻から付く）
+    return FileResponse(path, media_type=_audio_type(path), filename=path.name, content_disposition_type='inline',
+                        headers={'Cache-Control': 'no-cache'})
+
+
 def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     scheduler = Scheduler(svc)
 
@@ -201,8 +207,12 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     @app.get('/api/history/{history_id}/audio')
     def history_audio(history_id: int):
         """録音ファイルを返す（重複として移したものは移した先から）。Range に対応するのでシークできる。"""
-        path = svc.audio_file(history_id)
-        return FileResponse(path, media_type=_audio_type(path), filename=path.name, content_disposition_type='inline')
+        return _audio_response(svc.audio_file(history_id))
+
+    @app.get('/api/history/{history_id}/original')
+    def history_original(history_id: int):
+        """切り出した録音のオリジナル（重複置き場の、切り出し前の元のファイル）を返す。Range に対応する。"""
+        return _audio_response(svc.original_file(history_id))
 
     @app.post('/api/history/merge')
     def merge_history(body: dict = Body(...)):
@@ -240,6 +250,19 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
     def undo_cut(history_id: int):
         """残す範囲への切り出しを元に戻す（重複置き場の元のファイルを元の場所に戻し、切り出したファイルを消す）。"""
         return svc.undo_cut(history_id)
+
+    @app.get('/api/history/{history_id}/trim')
+    def trim_state(history_id: int):
+        """トリム画面の初期値。基準のファイル（base）の長さ（seconds）と今の範囲（start / end）。単位は秒。"""
+        return svc.trim_state(history_id)
+
+    @app.post('/api/history/{history_id}/trim')
+    def trim(history_id: int, body: dict = Body(...)):
+        """録音を start〜end（基準のファイルの先頭からの秒）に切り出す。base を渡すと、基準が変わっていたら断る。"""
+        base = body.get('base')
+        if base is not None and not isinstance(base, str):
+            raise Invalid('base は文字列')
+        return svc.trim(history_id, body.get('start'), body.get('end'), base)
 
     @app.post('/api/history/{history_id}/rerecord')
     def rerecord(history_id: int):

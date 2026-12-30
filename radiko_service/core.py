@@ -860,12 +860,34 @@ class Service:
         """連結を取り消す（元のファイルを元の場所に戻し、連結したファイルを消す）。"""
         return self._concat_call(self.concatenator.undo, history_id)
 
-    # ================= 切り出し（cut.py。ルールの残す範囲） =================
+    # ================= 切り出し（cut.py。ルールの残す範囲・トリム） =================
 
     def undo_cut(self, history_id: int) -> dict:
         """切り出しを元に戻す（切り出し前の元のファイルを元の場所に戻し、切り出したファイルを消す）。"""
+        return self._cut_call(self.cutter.undo, history_id)
+
+    def trim_state(self, history_id: int) -> dict:
+        """トリム画面の初期値（基準のファイルの長さと今の範囲）。"""
+        return self._cut_call(self.cutter.trim_state, history_id)
+
+    def trim(self, history_id: int, start: float, end: float, base: str | None = None) -> dict:
+        """録音を start〜end 秒に切り出す・切り出し直す。元のファイルは重複置き場に残る。"""
+        return self._cut_call(self.cutter.trim, history_id, start, end, base)
+
+    def original_file(self, history_id: int) -> Path:
+        """切り出した録音のオリジナル（重複置き場の、切り出し前の元のファイル）。"""
+        h = self.db.history_entry(history_id)
+        if h is None:
+            raise NotFound(f'history {history_id}')
+        path, why = self.cutter.original(h)
+        if not path:
+            raise Invalid(why)
+        return Path(path)
+
+    @staticmethod
+    def _cut_call(f, *a):
         try:
-            return self.cutter.undo(history_id)
+            return f(*a)
         except LookupError as e:
             raise NotFound(str(e)) from e
         except (ValueError, cut.CutError) as e:
@@ -1202,7 +1224,9 @@ class Service:
                  'mergeable': not self.deduper.mergeable(h),
                  'join': self._join_state(h),
                  'uncut': self._uncut_state(h),
-                 'audio': self._audio_state(h)}
+                 'trim': self._trim_state(h),
+                 'audio': self._audio_state(h),
+                 'original': self._original_state(h)}
                 for h in self.db.history(**kw)]
 
     def _join_state(self, h: dict) -> dict:
@@ -1218,6 +1242,15 @@ class Service:
         why = self.cutter.undoable(h)
         return {'available': not why, 'reason': why}
 
+    def _trim_state(self, h: dict) -> dict:
+        why = self.cutter.trimmable(h)
+        return {'available': not why, 'reason': why}
+
+    def _original_state(self, h: dict) -> dict:
+        """オリジナル（切り出し前の元のファイル）を再生できるか。"""
+        path, why = self.cutter.original(h)
+        return {'available': bool(path), 'path': path, 'reason': why}
+
     def _audio_state(self, h: dict) -> dict:
         path, why = self.deduper.current_file(h)
         return {'available': bool(path), 'path': path, 'reason': why}
@@ -1232,7 +1265,24 @@ class Service:
             r = c.execute("DELETE FROM reservations WHERE state IN ('done', 'failed', 'cancelled') AND start < ?",
                           (old,)).rowcount
         self.db.set_health('purge', {'at': self.now_str(), 'history': h, 'reservations': r, 'duplicates': q})
-        return {'history': h, 'reservations': r, 'duplicates': q}
+        return {'history': h, 'reservations': r, 'duplicates': q, 'compact': self.compact()}
+
+    def compact(self) -> dict:
+        """DB のファイルを縮める（db.Database.compact）。履歴の整理の後に行い、結果は健全性（database）に残す。
+
+        VACUUM は DB の読み書きを止めるので、録音中（別プロセスの run-due も含む）と番組表の取得中は行わず、次の整理に回す。
+        確かめてから終わるまで lock を持つので、そのあいだにこのプロセスの録音は始まらない。
+        """
+        with self.lock:
+            blocked = ('録音中' if self.db.reservations('WHERE state = ?', (RES_RECORDING,))
+                       else '番組表の取得中' if self._fetching else '')
+            out = self.db.compact(self.cfg.vacuum_free_ratio, blocked)
+        if 'error' in out:
+            logger.warning(f'DB を縮められない（履歴の整理は済んでいる）: {out["error"]}')
+        elif out['vacuumed']:
+            logger.info(f'DB を VACUUM した: 空き {out["free_ratio"]:.0%}、{out["bytes"][0]} → {out["bytes"][1]} バイト')
+        self.db.set_health('compact', {'at': self.now_str(), **out})
+        return out
 
     def health(self) -> dict:
         h = self.db.health()
@@ -1261,6 +1311,7 @@ class Service:
                       'next': self._next_fetch(h, now, sched_ok, bool(recording))},
             'scheduler': {'ok': sched_ok, 'heartbeat': beat, 'last_error': h.get('scheduler_error')},
             'regenerate': h.get('regenerate'),
+            'database': h.get('compact'),
             'reservations': counts,
             'programs': self.store.count(),
             'stale_rules': stale,

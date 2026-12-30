@@ -210,7 +210,10 @@ function closeModal(from) {
   if (f) f();
 }
 function dismissButton(label = 'やめる') { return h('button', { class: 'dismiss', 'data-label': label, onclick: () => closeModal() }, label); }
-$modal.addEventListener('click', (e) => { if (e.target === $modal) closeModal(); });
+// 枠の外を押したら閉じる。枠の中から外へドラッグして離したとき（つまみの操作など）は閉じない
+let modalDown = null;
+$modal.addEventListener('pointerdown', (e) => { modalDown = e.target; });
+$modal.addEventListener('click', (e) => { if (e.target === $modal && modalDown === $modal) closeModal(); });
 
 // ---------- 番組 ----------
 function progCard(p) {
@@ -742,24 +745,165 @@ function askDeleteFile(x) {
 
 // 録音の再生。<audio> は Authorization ヘッダーを付けられないので token はクエリで渡す。
 // サーバーは Range に対応するのでシークできる。押すまでプレーヤーを作らない（一覧で一斉に読み込まない）
+// kind: 'audio'（録音ファイル） / 'original'（切り出した録音の、切り出す前の元のファイル）
+function audioSrc(x, kind) {
+  const token = localStorage.getItem('api_token');
+  // ブラウザは同じ URL の音声を使い回す。切り出し・トリム・元に戻すで中身が変わったら別の URL にする（v はサーバーでは使わない）
+  const c = x.cut || {};
+  const v = [c.made_at, c.undone_at, c.trim && c.trim.start, c.trim && c.trim.end].join('_');
+  return `/api/history/${x.id}/${kind}?` + new URLSearchParams({ v, ...(token ? { token } : {}) });
+}
 function audioInfo(x) {
   const a = x.audio || {};
-  if (!a.available) return x.status === 'success' && a.reason && !(x.deleted || {}).at ? h('div', { class: 'muted' }, '再生できない: ', a.reason) : null;
-  const box = h('div', { class: 'row' });
+  const orig = x.original || {};
+  const why = !a.available && x.status === 'success' && a.reason && !(x.deleted || {}).at ? h('div', { class: 'muted' }, '再生できない: ', a.reason) : null;
+  if (!a.available && !orig.available) return why;
   const moved = (x.dedupe || {}).state === 'merged';
-  const b = h('button', {}, moved ? '再生（重複置き場のファイル）' : '再生');
-  b.onclick = () => {
-    const token = localStorage.getItem('api_token');
-    const src = `/api/history/${x.id}/audio` + (token ? '?token=' + encodeURIComponent(token) : '');
-    const player = h('audio', { controls: true, preload: 'metadata', src, class: 'player' });
-    player.onerror = () => toast('再生できない（ファイルが動かされたか、トークンが違う）');
-    fill(box, player, del);
+  const slot = h('div', {});      // プレーヤーは録音ごとに1つ。もう一方を押すと入れ替わる
+  const play = (kind, label) => {
+    slot.querySelectorAll('audio').forEach((p) => p.pause());
+    const player = h('audio', { controls: true, preload: 'metadata', src: audioSrc(x, kind), class: 'player' });
+    // ファイルがなくなっていれば、一覧を今の状態に描き直す（再生できないボタンを残さない）
+    player.onerror = () => { toast('再生できない（ファイルが動かされたか、トークンが違う）'); refreshPage('/history'); };
+    fill(slot, h('div', { class: 'muted' }, `再生中: ${label}`), player);
     player.play().catch(() => {});
   };
-  const del = opButton('delete', recTargets([x]), moved ? '重複ファイルを削除' : '録音ファイルを削除', () => askDeleteFile(x),
-    { class: 'danger', title: 'この録音のファイルを削除する（履歴は残る）' });
-  fill(box, b, del);
-  return box;
+  const label = moved ? '再生（重複置き場のファイル）' : '再生';
+  const t = x.trim || {};
+  return h('div', {}, why, h('div', { class: 'row' },
+    a.available ? h('button', { onclick: () => play('audio', orig.available ? '切り出し版' : '録音ファイル') }, label) : null,
+    orig.available ? h('button', { title: `切り出す前の録音を再生する（重複置き場: ${orig.path}）`, onclick: () => play('original', 'オリジナル版（切り出す前）') }, 'オリジナル版再生') : null,
+    a.available ? opButton('trim', recTargets([x]), 'トリム', () => openTrim(x),
+      { enabled: () => !!t.available, title: t.available ? '聞きながら前後の位置を決めて切り出す' : `トリムできない: ${t.reason}` }) : null,
+    a.available ? opButton('delete', recTargets([x]), moved ? '重複ファイルを削除' : '録音ファイルを削除', () => askDeleteFile(x),
+      { class: 'danger', title: 'この録音のファイルを削除する（履歴は残る）' }) : null), slot);
+}
+
+// トリム。基準のファイル（切り出した録音ならオリジナル、そうでなければ録音ファイル）を聞きながら前後の位置を決めて切り出す。
+// 位置はすべて基準のファイルの先頭からの秒で、0.1秒単位（表示どおりの値を送る）
+const TRIM_AROUND = 30;    // 「範囲の前後だけ」で見せる、範囲の外側の秒数
+const TRIM_LISTEN = 5;     // 境目の前後を聞く秒数
+const TRIM_MIN = 1;
+function secText(s) {
+  const t = Math.round(s * 10);
+  return `${Math.floor(t / 600)}:${String(Math.floor((t % 600) / 10)).padStart(2, '0')}.${t % 10}`;
+}
+// 「43:05.2」「1:03:05」「2585.2」（秒）を秒にする。読めなければ NaN
+function parseSec(v) {
+  const m = v.trim().match(/^(?:(?:(\d+):)?(\d+):)?(\d+(?:\.\d+)?)$/);
+  if (!m || (m[2] !== undefined && +m[3] >= 60) || (m[1] !== undefined && +m[2] >= 60)) return NaN;
+  return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + +m[3];
+}
+async function openTrim(x) {
+  const t = await api(`/api/history/${x.id}/trim`);
+  document.querySelectorAll('audio').forEach((p) => p.pause());
+  const total = t.seconds;
+  const range = { start: t.start, end: t.end };
+  let whole = !t.original;     // 切り出してあれば、今の範囲の前後だけを見せて始める
+  let stopAt = null;
+  const audio = h('audio', { preload: 'metadata', src: audioSrc(x, t.original ? 'original' : 'audio') });
+  audio.onerror = () => { if (audio.getAttribute('src')) toast('再生できない（ファイルが動かされたか、トークンが違う）'); };
+
+  const problem = () => {
+    if (Number.isNaN(range.start) || Number.isNaN(range.end)) return '位置は 分:秒（例 43:05.2）か秒で入力する';
+    if (range.end > total + 0.05) return `終了が録音の長さ（${secText(total)}）を超える`;
+    if (range.end - range.start < TRIM_MIN) return `終了は開始より${TRIM_MIN}秒以上後にする`;
+    if (!t.original && range.start < 0.05 && range.end >= total - 0.1) return '範囲が録音の全体。前後の位置を決める';
+    return '';
+  };
+  const view = () => {         // つまみで動かせる範囲
+    const ok = range.end > range.start;
+    return whole || !ok ? [0, total] : [Math.max(0, range.start - TRIM_AROUND), Math.min(total, range.end + TRIM_AROUND)];
+  };
+
+  // 再生
+  const pos = h('b', { id: 'trim-pos' });
+  const seek = h('input', { type: 'range', step: '0.1', id: 'trim-seek', 'aria-label': '再生位置' });
+  const keep = h('div', { class: 'trim-keep' });
+  const lo = h('span', { class: 'muted' });
+  const hi = h('span', { class: 'muted' });
+  const playBtn = h('button', { id: 'trim-play', onclick: () => { if (audio.paused) play(audio.currentTime, null); else audio.pause(); } });
+  const play = (from, to) => {
+    if (Math.abs(audio.currentTime - from) > 0.001) audio.currentTime = from;
+    stopAt = to;
+    audio.play().catch((e) => { if (e.name !== 'AbortError') toast('再生できない: ' + e.message); });
+  };
+  const jump = (s) => { stopAt = null; audio.currentTime = Math.min(total, Math.max(0, s)); };
+  const paintPos = () => {
+    pos.textContent = secText(audio.currentTime);
+    seek.value = audio.currentTime;
+    playBtn.textContent = audio.paused ? '▶ 再生' : '⏸ 一時停止';
+  };
+  const tick = () => {
+    if (stopAt !== null && audio.currentTime >= stopAt) { const at = stopAt; stopAt = null; audio.pause(); audio.currentTime = at; }
+    paintPos();
+    if (!audio.paused && audio.isConnected) requestAnimationFrame(tick);
+  };
+  for (const ev of ['play', 'pause', 'timeupdate', 'seeked', 'loadedmetadata']) audio.addEventListener(ev, ev === 'play' ? tick : paintPos);
+  audio.addEventListener('timeupdate', () => { if (stopAt !== null) tick(); });   // 裏のタブでは requestAnimationFrame が止まる
+  seek.addEventListener('input', () => jump(+seek.value));
+
+  // 範囲
+  const fields = {};
+  const status = h('div', { id: 'trim-status' });
+  const zoom = h('button', { onclick: () => { whole = !whole; paint(); } });
+  const paint = (typing) => {
+    for (const k of ['start', 'end']) if (k !== typing && !Number.isNaN(range[k])) fields[k].value = secText(range[k]);
+    const [a, b] = view();
+    seek.min = a; seek.max = b;
+    lo.textContent = secText(a); hi.textContent = secText(b);
+    const why = problem();
+    const pct = (s) => `${Math.min(100, Math.max(0, ((s - a) / (b - a)) * 100))}%`;
+    keep.hidden = !(range.end > range.start);
+    keep.style.left = pct(range.start);
+    keep.style.right = `calc(100% - ${pct(range.end)})`;
+    zoom.textContent = whole ? '範囲の前後だけを表示' : '全体を表示（範囲を広げる）';
+    fill(status, why ? h('span', { class: 'trim-bad' }, why) : `残す長さ ${secText(range.end - range.start)}（全体 ${secText(total)}）`);
+    around.forEach((btn) => { btn.disabled = !(range.end > range.start); });
+    paintOp(ok);
+    paintPos();
+  };
+  const set = (k, s) => { range[k] = Math.round(Math.min(total, Math.max(0, s)) * 10) / 10; paint(); };
+  const edge = (k, label) => {
+    const input = h('input', { name: `trim_${k}`, class: 'trim-time', inputmode: 'text', autocomplete: 'off', 'aria-label': `${label}（分:秒）` });
+    input.addEventListener('input', () => { range[k] = parseSec(input.value); paint(k); });
+    input.addEventListener('change', () => paint());
+    fields[k] = input;
+    const nudge = (d) => h('button', { title: `${label}を${Math.abs(d)}秒${d < 0 ? '前' : '後'}へ`, 'data-nudge': `${k}${d > 0 ? '+' : ''}${d}`,
+      onclick: () => { if (!Number.isNaN(range[k])) set(k, range[k] + d); } }, `${d > 0 ? '+' : '−'}${Math.abs(d)}秒`);
+    return h('div', { class: 'row' }, h('b', {}, label), nudge(-1), nudge(-0.1), input, nudge(0.1), nudge(1),
+      h('button', { onclick: () => set(k, audio.currentTime) }, `現在位置を${label}に設定`));
+  };
+  const L = TRIM_LISTEN;
+  const around = [
+    h('button', { onclick: () => play(Math.max(0, range.start - L), range.start + L) }, '開始の前後'),
+    h('button', { onclick: () => play(range.start, range.end) }, '開始から'),
+    h('button', { onclick: () => play(Math.max(range.start, range.end - L), range.end) }, '終了の直前'),
+    h('button', { onclick: () => play(Math.max(0, range.end - L), Math.min(total, range.end + L)) }, '終了の前後'),
+  ];
+  const ok = opButton('trim', recTargets([x]), 'この範囲で切り出す', async (btn) => {
+    audio.pause();
+    await api(`/api/history/${x.id}/trim`, { method: 'POST', body: { start: range.start, end: range.end, base: t.base } });
+    closeModal(btn); toast('トリムした');
+  }, { class: 'primary', refresh: true, enabled: () => !problem() });
+  const step = (d) => h('button', { onclick: () => jump(audio.currentTime + d) }, `${d > 0 ? '+' : '−'}${Math.abs(d)}秒`);
+  openModal(
+    h('h2', {}, 'トリム'),
+    h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
+    h('p', { class: 'muted' }, t.original ? '切り出す前の録音（オリジナル）を聞きながら、今の範囲を調整する。範囲の外へ広げることもできる。'
+      : '録音の全体から、残す範囲を決める。'),
+    audio,
+    h('div', { class: 'trim-bar' }, keep), seek,
+    h('div', { class: 'row trim-ends' }, lo, zoom, hi),
+    h('div', { class: 'row' }, playBtn, step(-5), step(-1), pos, step(1), step(5)),
+    h('div', { class: 'row' }, h('span', { class: 'muted' }, '範囲を聞く:'), around),
+    edge('start', '開始'), edge('end', '終了'), status,
+    h('p', { class: 'muted' }, `適用すると ${t.filepath} を置き換える（タグはそのまま）。${t.original ? 'オリジナルは重複置き場に残る' : `今のファイルはオリジナルとして重複置き場（${t.quarantine_dir}）へ移す`}`
+      + `${t.quarantine_days ? `（最後に切り出してから${t.quarantine_days}日後に削除）` : '（削除しない）'}。それまでは「切り出しを元に戻す」で切り出す前に戻せる。`),
+    h('div', { class: 'row' }, ok, dismissButton()));
+  modalClosed = () => { audio.pause(); audio.removeAttribute('src'); audio.load(); };
+  jump(range.start);
+  paint();
 }
 
 // 選んだ録音を同じ内容として集約する（残す1件を選ぶ。ほかは重複として移す）
@@ -863,12 +1007,13 @@ function concatInfo(x) {
     u.available ? h('div', { class: 'row' }, undo) : h('div', { class: 'muted' }, '連結を取り消せない: ', u.reason));
 }
 
-// 残す範囲への切り出し（history.cut）。切り出せなければ全部残し、理由を出す
+// 切り出し（history.cut。ルールの残す範囲・トリム）。切り出せなければ全部残し、理由を出す
 function cutInfo(x) {
   const c = x.cut || {};
+  const kept = c.trim ? `トリム ${secText(c.trim.start)}〜${secText(c.trim.end)}` : c.range ? `残す範囲 ${rangeText(c.range)}` : '';
   if (c.reason) return h('div', { class: 'muted' }, badge('warn', '切り出していない'), ` 残す範囲 ${rangeText(c.range)}: ${c.reason}。録音は全部残した`);
   if (!c.made_at) return null;
-  if (c.undone_at) return h('div', { class: 'muted' }, `残す範囲（${rangeText(c.range)}）への切り出しを元に戻した（${when(c.undone_at)}）`);
+  if (c.undone_at) return h('div', { class: 'muted' }, `${kept} の切り出しを元に戻した（${when(c.undone_at)}）`);
   const u = x.uncut || {};
   const undo = opButton('undo-cut', recTargets([x]), '切り出しを元に戻す', () => {
     const ok = opButton('undo-cut', recTargets([x]), '元に戻す', async (btn) => {
@@ -882,7 +1027,7 @@ function cutInfo(x) {
   });
   const min = (s) => `${Math.round(s / 6) / 10}分`;
   return h('div', { class: 'card' },
-    h('div', {}, badge('changed', `残す範囲 ${rangeText(c.range)}`), ` を切り出した（${min(c.seconds[0])} → ${min(c.seconds[1])}）`),
+    h('div', {}, badge('changed', kept), ` を切り出した（${min(c.seconds[0])} → ${min(c.seconds[1])}）`),
     h('div', { class: 'muted' }, c.original_deleted ? `切り出す前の録音は${when(c.original_deleted.at)}に削除した（重複置き場の保存期間）` : `切り出す前の録音は重複置き場: ${c.moved_to}`),
     u.available ? h('div', { class: 'row' }, undo) : c.original_deleted ? null : h('div', { class: 'muted' }, '元に戻せない: ', u.reason));
 }

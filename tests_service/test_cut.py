@@ -314,9 +314,9 @@ def test_same_episode_is_merged_by_cut_audio(tmp_path, audio):  # noqa: F811
     assert d['evidence']['durations_seconds'] == [pytest.approx(54, abs=0.2)] * 2     # 切り出した後どうし
     assert length(h['LFR']['filepath']) == pytest.approx(54, abs=0.2) and not Path(h['SBC']['filepath']).exists()
     assert len(quarantined(svc)) == 3       # 切り出し前の元2つと、集約した SBC
-    # 集約に入っているあいだは元に戻せない。集約を取り消せば、切り出した後のファイルが戻り、元にも戻せる
-    for x in h.values():
-        assert not x['uncut']['available'] and '集約' in x['uncut']['reason']
+    # 重複として移したあいだは元に戻せない（残した方はファイルが元の場所にあるので戻せる）。
+    # 集約を取り消せば、切り出した後のファイルが戻り、元にも戻せる
+    assert not h['SBC']['uncut']['available'] and '集約' in h['SBC']['uncut']['reason'] and h['LFR']['uncut']['available']
     svc.restore_duplicate(h['SBC']['id'])
     assert length(h['SBC']['filepath']) == pytest.approx(54, abs=0.2)
     svc.undo_cut(h['SBC']['id'])

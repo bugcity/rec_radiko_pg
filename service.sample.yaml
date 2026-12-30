@@ -4,6 +4,8 @@
 # 相対パスはこのファイルの置き場所から解決する。
 
 db_path: ./service_data/service.db
+# 1日1回の履歴の整理のとき、DB の空きページの割合がこれを超えていたら VACUUM してファイルを縮める（1 なら行わない）
+vacuum_free_ratio: 0.25
 storage_dir: ./storage
 tmp_dir: ./service_data/tmp
 rec_radiko_ts_sh: ../rec_radiko_ts/rec_radiko_ts.sh

@@ -136,7 +136,7 @@ class Deduper:
         h = db.history_entry(history_id)
         if h is None or not comparable(h):
             return None
-        comparisons, matches = [], []
+        comparisons, matches, cut_before = [], [], h['cut']
         durations = {h['id']: duration(Path(h['filepath']))}
         for c in self.candidates(h):
             brief = {'with': c['id'], 'station': c['station'], 'start': c['start'], 'title': c['title']}
@@ -155,8 +155,10 @@ class Deduper:
             h = db.history_entry(history_id)
             if h is None:
                 return None
-            matches = [(c, ev) for c, ev in ((db.history_entry(c['id']), ev) for c, ev in matches)
-                       if c is not None and comparable(c)] if comparable(h) else []
+            # 切り出し・トリムで中身が変わった録音も同じ（比べた音声ではなくなっている）
+            now = [(c['cut'], db.history_entry(c['id']), ev) for c, ev in matches]
+            matches = [(c, ev) for cut, c, ev in now if c is not None and comparable(c) and c['cut'] == cut
+                       ] if comparable(h) and h['cut'] == cut_before else []
             d = {**h['dedupe'], 'checked_at': self.svc.now_str(), 'comparisons': comparisons}
             db.set_history_dedupe(h['id'], d)
             if matches:

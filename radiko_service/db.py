@@ -236,6 +236,37 @@ class Database:
         with self._lock:
             return self._conn.execute(sql, tuple(params)).fetchall()
 
+    def compact(self, min_free_ratio: float, blocked: str = '') -> dict:
+        """空きページの割合が min_free_ratio を超えていれば VACUUM し、WAL を切り詰める。失敗しても例外は出さず error に残す。
+
+        VACUUM は終わるまで読み書きを止める。blocked（今は止められない理由）があれば行わない。
+        WAL の切り詰めは短いので、VACUUM をしないときも行う（VACUUM の後は、これでファイルが縮む）。
+        """
+        with self._lock:
+            def pragma(name):
+                return self._conn.execute(f'PRAGMA {name}').fetchone()[0]
+            out: dict = {'vacuumed': False}
+            try:
+                pages, size = pragma('page_count'), pragma('page_size')
+                out['free_ratio'] = round(pragma('freelist_count') / max(pages, 1), 3)
+                out['bytes'] = [pages * size, pages * size]
+                if out['free_ratio'] > min_free_ratio:
+                    if blocked:
+                        out['skipped'] = blocked
+                    else:
+                        self._conn.execute('VACUUM')
+                        out['vacuumed'] = True
+                        out['bytes'][1] = pragma('page_count') * size
+            except sqlite3.Error as e:
+                out['error'] = f'VACUUM: {e}'
+            try:
+                busy = self._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]
+                out['wal_truncated'] = not busy
+            except sqlite3.Error as e:
+                out['wal_truncated'] = False
+                out['error'] = '、'.join(filter(None, [out.get('error'), f'wal_checkpoint: {e}']))
+            return out
+
     # ---- stations ----
     def upsert_stations(self, rows: list[dict]) -> None:
         with self.tx() as c:

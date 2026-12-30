@@ -38,6 +38,7 @@ _EPISODE_SYMBOLS = re.compile(r'[\s!！?？・･:：~～〜()\[\]【】「」�
 _PART_SUFFIX = re.compile(r'(?:(?:part|pt\.?|パート|その)(?:\d+|[ivx]+)|第\d+部)$')
 
 
+@lru_cache(maxsize=1 << 18)
 def episode_title(text: str) -> str:
     """同一放送回の判定用。語や回数は消さず、表記差だけを消す（現行版の規則に # を加えたもの。normalize と同じ理由）。
 

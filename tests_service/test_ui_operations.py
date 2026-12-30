@@ -73,10 +73,9 @@ class Ui:
         return got
 
 
-@pytest.fixture
-def ui(tmp_path, audio, browser):  # noqa: F811
+def serve_ui(svc, browser):
+    """svc を一時ポートで起動し、ブラウザで開く。"""
     import uvicorn
-    svc, clock, lfr, sbc = recorded(tmp_path, audio, sbc='same')
     app = create_app(svc)
 
     @app.middleware('http')
@@ -96,11 +95,18 @@ def ui(tmp_path, audio, browser):  # noqa: F811
     ctx = browser.new_context()
     ctx.set_default_timeout(10000)
     u = Ui(svc, ctx.new_page(), f'http://127.0.0.1:{port}')
-    u.ids = [lfr['id'], sbc['id']]
     yield u
     ctx.close()
     server.should_exit = True
     t.join(5)
+
+
+@pytest.fixture
+def ui(tmp_path, audio, browser):  # noqa: F811
+    svc, clock, lfr, sbc = recorded(tmp_path, audio, sbc='same')
+    for u in serve_ui(svc, browser):
+        u.ids = [lfr['id'], sbc['id']]
+        yield u
 
 
 def pick_all(ui):
@@ -206,15 +212,73 @@ def test_reservation_rule_and_settings_buttons_run_once(ui):
     assert [x.split('?')[0] for x in ui.take()] == [f'DELETE /api/rules/{new}'] and len(svc.db.rules()) == n
     # 設定・番組表の取得
     ui.open('#/settings')
-    for i, path in ((0, 'favorites'), (1, 'once'), (2, 'notify')):
+    for i, path in ((0, 'favorites'), (1, 'station-priority'), (2, 'once'), (3, 'notify')):
         card = f'#view > div > .card:nth-of-type({i + 1})'
-        if i == 0:
+        if i in (0, 1):
+            for b in p.locator(f'{card} .fav button.danger').all()[::-1]:   # 局一覧にない初期値を外す
+                b.click()
             p.locator(f'{card} .station-q').fill('SBC')
             p.locator(f'{card} .cand').first.click()
         ui.hammer('保存', card)
         assert ui.take() == [f'PUT /api/settings/{path}']
     ui.hammer('service.yaml の値に戻す', '#favorites')
     assert ui.take() == ['DELETE /api/settings/favorites']
+    ui.hammer('service.yaml の値に戻す', '#station-priority')
+    assert ui.take() == ['DELETE /api/settings/station-priority']
     ui.open('#/status')
     ui.hammer('今すぐ番組表を取得')
     assert ui.take()[:1] == ['POST /api/fetch']
+
+
+@pytest.fixture
+def prio_ui(tmp_path, browser):
+    """4局で同じ番組を枠・表記違いで流し、おすすめに出る履歴と、1局を予約するルールがあるサービス。"""
+    from .helpers import make_service, prog
+    pfm, d = '三四郎（小宮浩信、相田周二）', '20260106'
+    sp = '三四郎のオールナイトニッポン 新春初笑い'
+    data = {'LFR': [prog('LFR', d + '000000', d + '043000', sp + 'SP 2026→2027', pfm)],
+            'SBC': [prog('SBC', d + '000000', d + '043000', sp + 'ＳＰ　２０２６－２０２７', pfm)],
+            'BSN': [prog('BSN', d + '010000', d + '030000', sp, pfm)],
+            'HBC': [prog('HBC', d + '220000', d + '233000', sp, pfm)]}
+    for st in ('LFR', 'SBC'):
+        data[st].append(prog(st, '20260107010000', '20260107020000', '予約する番組'))
+    svc, _ = make_service(tmp_path, data, station_priority=['LFR', 'BSN'])
+    svc.fetch_programs()
+    for s in ('20251230030000', '20260102030000'):
+        svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': s, 'end': s, 'title': '過去の番組',
+                            'pfm': pfm, 'rule_name': 'x', 'status': 'success', 'finished_at': s})
+    svc.add_rule(svc.rule_from_input({'name': '予約', 'condition': {'field': 'title', 'op': 'exact', 'value': '予約する番組'}}))
+    yield from serve_ui(svc, browser)
+
+
+def test_edit_station_priority_then_recommendations_follow(prio_ui):
+    """設定画面で追加・並び替え・削除して保存 → 再起動なしで、おすすめの束ねの代表局と予約の局が変わる。"""
+    ui, p = prio_ui, prio_ui.page
+    dialogs = []
+    p.on('dialog', lambda d: dialogs.append(d.message))
+    cards = lambda: [c.inner_text() for c in p.locator('#view .card').all()]
+    card = '#station-priority'
+
+    def rows():
+        return [re.search(r'（(\w+)）', x).group(1) for x in p.locator(f'{card} .fav').all_inner_texts()]
+
+    ui.open('#/recommend')
+    first, shifted = cards()   # 枠・表記の違う3局は1件、時差ネットの HBC は別
+    assert '00:00-04:30' in first and '同じ放送回' in first and 'BSN' in first and 'SBC' in first and 'HBC' not in first
+    assert 'HBC' in shifted and '同じ放送回' not in shifted
+    ui.open('#/settings')
+    assert rows() == ['LFR', 'BSN'] and ui.button('保存', card).is_disabled()
+    p.locator(f'{card} .station-q').fill('SBC')
+    p.locator(f'{card} .cand').first.click()
+    for _ in range(2):
+        p.locator(f'{card} .fav').nth(rows().index('SBC')).locator('button[title="上へ"]').click()
+    p.locator(f'{card} .fav').nth(2).locator('button.danger').click()
+    assert rows() == ['SBC', 'LFR']
+    ui.button('保存', card).click()
+    assert ui.take() == ['PUT /api/settings/station-priority']
+    assert len(dialogs) == 1 and '採用局が変わる 1件' in dialogs[0] and 'LFR → SBC' in dialogs[0]
+    assert rows() == ['SBC', 'LFR'] and 'サービスに保存した値' in p.locator(card).inner_text()
+    ui.open('#/recommend')
+    first, _ = cards()
+    assert re.search(r'同じ放送回: LFR .* / BSN ', first)
+    assert [r.station for r in ui.svc.db.reservations()] == ['SBC']

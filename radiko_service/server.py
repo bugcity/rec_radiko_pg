@@ -303,6 +303,28 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         """保存したお気に入り局を消して service.yaml の値に戻す。"""
         return svc.reset_favorites()
 
+    @app.get('/api/settings/station-priority')
+    def station_priority_settings():
+        """局の優先順位（同じ放送回が複数局にあるときの代表局の順）。defaults は service.yaml の値。"""
+        return svc.station_priority_settings()
+
+    @app.put('/api/settings/station-priority')
+    def update_station_priority(body: dict = Body(...)):
+        """局の優先順位を並び順ごと保存し、すぐ反映する（予約も作り直す）。body は {"station_priority": [局コード, ...]}。"""
+        if 'station_priority' not in body:
+            raise Invalid('station_priority が必要')
+        return svc.update_station_priority(body['station_priority'])
+
+    @app.delete('/api/settings/station-priority')
+    def reset_station_priority():
+        """保存した局の優先順位を消して service.yaml の値に戻し、すぐ反映する。"""
+        return svc.reset_station_priority()
+
+    @app.post('/api/settings/station-priority/preview')
+    def preview_station_priority(body: dict = Body(...)):
+        """保存せずに、予約への影響範囲を返す。station_priority を省くと service.yaml の値に戻したときの影響。"""
+        return svc.station_priority_impact(body.get('station_priority'))
+
     @app.get('/api/settings/once')
     def once_template_settings():
         """「この回だけ録音」の保存先とタグ（album/title/filename/storage_dir）。空の項目は既定値。"""

@@ -109,7 +109,7 @@ def broadcast_of(title: str, start: str, end: str, pfm: str = '') -> tuple:
 
 
 def same_broadcast(a: tuple, b: tuple) -> bool:
-    """同一放送回か（予約済みの判定に使う）。a, b は broadcast_of の値。
+    """同一放送回か（おすすめの予約済みの除外と束ねに使う）。a, b は broadcast_of の値。
 
     放送時間が重なることを必須とし（時間の重ならない時差ネットは別の放送）、そのうえで番組名が次のどちらかなら
     局や開始・終了が違っても同じ放送回とする（ネット局ごとに枠の切り方や番組名の表記が違う同じ放送）。
@@ -126,6 +126,55 @@ def same_broadcast(a: tuple, b: tuple) -> bool:
         return True
     short, long_ = sorted((a[0], b[0]), key=len)
     return bool(short) and long_.startswith(short) and bool(a[3] & b[3])
+
+
+def broadcasts(progs: Iterable[Program]) -> list[tuple]:
+    return [broadcast_of(p.title, p.start, p.end, p.pfm) for p in progs]
+
+
+def any_same_broadcast(a: list[tuple], b: list[tuple]) -> bool:
+    """a のどれかが b のどれかと同一放送回か（どちらも broadcast_of の値のリスト）。"""
+    return any(same_broadcast(x, y) for x in a for y in b)
+
+
+def hours_of(p: Program) -> list[str]:
+    """放送中の1時間の枠（YYYYMMDDHH）。時間の重なる放送は必ず同じ枠を1つ以上持つ。"""
+    t, end = parse_time(p.start).replace(minute=0, second=0), parse_time(p.end)
+    out = []
+    while t < end:
+        out.append(t.strftime('%Y%m%d%H'))
+        t += timedelta(hours=1)
+    return out
+
+
+def bundle_broadcasts(episodes: Iterable[list[Program]], stations: list[str]) -> list[list[Program]]:
+    """同一放送回（same_broadcast）を1件に束ねる。各組の先頭が代表。
+
+    episodes は episode_key が同じ放送の組。局の順位（stations の順 → 局コード）、同じ局なら開始順に見て、先に代表に
+    なった放送と同一放送回ならその代表に束ねる。代表とだけ比べるので、束ねたものは必ず代表と時間が重なり、
+    代表を予約したときに予約済みとして除かれるもの（any_same_broadcast）と一致する。
+    """
+    rank = ranker(stations)
+
+    def order(p: Program) -> tuple:
+        return (rank(p.station), p.station, p.start)
+    # 同一放送回は時間が重なり番組名の先頭も同じなので、代表は（番組名（表記差を除く）の先頭1文字, 放送中の1時間）で引く
+    heads: dict[tuple, list[int]] = {}
+    values_of: list[tuple] = []      # 代表の値（out と同じ並び）
+    out: list[list[Program]] = []
+    for progs in sorted((sorted(ps, key=order) for ps in episodes), key=lambda ps: order(ps[0])):
+        values = broadcasts(progs)
+        slots = [(values[0][0][:1], hour) for hour in hours_of(progs[0])]
+        near = sorted({i for k in slots for i in heads.get(k, ())})
+        found = next((i for i in near if any_same_broadcast(values, [values_of[i]])), None)
+        if found is not None:
+            out[found].extend(progs)
+            continue
+        for k in slots:
+            heads.setdefault(k, []).append(len(out))
+        values_of.append(values[0])
+        out.append(list(progs))
+    return [b[:1] + sorted(b[1:], key=order) for b in out]
 
 
 class ProgramSource(Protocol):

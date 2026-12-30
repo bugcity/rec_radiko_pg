@@ -101,12 +101,12 @@ def build_sp(tmp_path, extra=None):
 
 def test_same_broadcast_on_other_stations_with_other_slots_is_not_recommended(tmp_path):
     svc = build_sp(tmp_path)
-    # 予約前は局・枠ごとに出る（開始・終了の違う放送は1件にまとめない）
-    assert recs(svc) == [('LFR', D + '000000', []), ('STV', D + '000000', []), ('BSS', D + '010000', ['RKB'])]
+    # 予約前は枠・表記の違う局も1件に束ねる（予約済みの除外と同じ同一放送回の定義）
+    assert recs(svc) == [('LFR', D + '000000', ['BSS', 'RKB', 'STV'])]
     res = svc.reserve_once(('LFR', D + '000000', D + '043000'))
     assert recs(svc) == []
     svc.cancel(res['id'])
-    assert len(recs(svc)) == 3
+    assert len(recs(svc)) == 1
 
 
 def test_same_broadcast_bundled_into_reservation_is_not_recommended(tmp_path):
@@ -185,9 +185,9 @@ def test_split_reservation_hides_other_stations_notation(tmp_path):
 def test_each_split_part_hides_only_overlapping_slots(tmp_path):
     svc = build_split(tmp_path)
     # Part2（01:00-03:00）だけ予約: 時間の重なる BSS/BSN の 01:00、RNB/SBC の 01:00-04:30 は消え、
-    # 03:00 の BSS/BSN と LFR の Part1・Part3 は残る
+    # LFR の Part1・Part3 は残り、03:00 の BSS/BSN（短い表記、出演者が共通）は Part3 に束ねる
     svc.reserve_once(('LFR', T1, T3))
-    assert recs(svc) == [('LFR', T0, []), ('LFR', T3, ['BSS']), ('BSN', T3, [])]
+    assert recs(svc) == [('LFR', T0, []), ('LFR', T3, ['BSN', 'BSS'])]
 
 
 def test_short_title_without_common_performer_is_still_recommended(tmp_path):
@@ -213,6 +213,41 @@ def test_prefix_needs_overlap_and_is_not_applied_to_time_shifted(tmp_path):
     reserve_split(svc)
     # 並びは種類（特番が先）→ 開始
     assert recs(svc) == [('OBC', '20270102010000', []), ('HBC', D + '220000', [])]
+
+
+# ---- 束ね: 予約済みの除外と同じ同一放送回の定義 ----
+def test_bundle_uses_same_broadcast_and_keeps_time_shifted_apart(tmp_path):
+    svc = build_split(tmp_path, extra={
+        'HBC': [prog(station='HBC', title=BSN, pfm=PFM, start=D + '220000', end=D + '233000')]})
+    r = svc.recommendations()
+    # RNB・SBC の 01:00-04:30 は Part2・Part3 の両方と重なる。先に始まる Part2 に束ね、2回は出さない
+    assert recs(svc) == [('LFR', T0, []), ('LFR', T1, ['BSN', 'BSS', 'RNB', 'SBC']), ('LFR', T3, ['BSN', 'BSS']),
+                         ('HBC', D + '220000', [])]
+    assert {'station': 'RNB', 'start': T1, 'end': T45} in r[1]['other_stations']
+
+
+def test_reserving_representative_hides_exactly_its_bundle(tmp_path):
+    svc = build_split(tmp_path)
+    before = recs(svc)
+    svc.reserve_once(('LFR', T1, T3))
+    assert recs(svc) == [x for x in before if x[1] != T1]
+
+
+def test_bundled_slots_all_overlap_representative(tmp_path):
+    # 代表が短い枠（STV 00:00-01:00）なら、代表と重ならない枠（BSS 01:00-03:00）は間の LFR が重なっていても束ねない
+    svc = build_sp(tmp_path)
+    svc.settings.station_priority = ['STV']
+    assert recs(svc) == [('STV', D + '000000', ['LFR']), ('BSS', D + '010000', ['RKB'])]
+
+
+def test_short_title_without_common_performer_is_not_bundled(tmp_path):
+    svc = build_split(tmp_path, bsn_pfm='三四郎ファン')
+    for start in ('20261215030000', '20261216030000'):
+        svc.db.add_history({'reservation_ids': [], 'station': 'LFR', 'start': start, 'end': start,
+                            'title': f'別の番組 {start}', 'pfm': '三四郎ファン', 'rule_name': 'x', 'status': 'success',
+                            'finished_at': start})
+    got = recs(svc)
+    assert ('BSN', T1, []) in got and ('LFR', T1, ['BSS', 'RNB', 'SBC']) in got
 
 
 def test_episode_title_absorbs_part_and_separators():

@@ -17,6 +17,7 @@ favorites: [LFR, TBS, QRR]
 
 # 同じ放送回（表記差を除いた番組名・開始・終了が同じ）が複数局にあるときに録る局の順位。
 # ルールの preferred_stations を先に見て、次にこの順。どちらにもない局は局コード順。既定は関東のキー局
+# （初期値。Web UI の「設定」→「局の優先順位」で変えて保存するとそちらが優先される）
 station_priority: [LFR, TBS, QRR, FMT, FMJ]
 
 # 連結キー・番組キーを作るとき末尾から除く正規表現（現行 key_strip_regex と同じ）

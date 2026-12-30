@@ -56,7 +56,7 @@ class Service:
         self.clock = clock or (lambda: datetime.now(tz).replace(tzinfo=None))
         self.settings = planner.Settings(
             key_strip_regex=cfg.key_strip_regex,
-            station_priority=cfg.station_priority,
+            station_priority=self.station_priority,
             timefree_days=cfg.recording.timefree_days,
             deadline_margin_minutes=cfg.recording.deadline_margin_minutes,
             start_delay_minutes=cfg.recording.start_delay_minutes,
@@ -284,29 +284,33 @@ class Service:
             m = self.matcher()
             before = planner.plan(m, current, existing_list)
             after = planner.plan(m, after_rules, existing_list)
-            imp = planner.impact(before, after, existing)
             rule_names = {r.id: r.name for r in after_rules} | {r.id: r.name for r in current}
             return {
                 'rule': rule.to_dict() if rule is not None else None,
                 'description': conditions.describe(rule.condition) if rule is not None else None,
                 'matches': self._match_report(m, rule, after, existing, rule_names) if rule is not None else [],
-                'impact': {
-                    'added': [self._entry_brief(after[k], existing.get(k), rule_names) for k in imp.added],
-                    'removed': [self._entry_brief(before[k], existing.get(k), rule_names) for k in imp.removed],
-                    'adopted_changed': [
-                        {**self._entry_brief(after[k], existing.get(k), rule_names),
-                         'adopted_before': {'id': b, 'name': rule_names.get(b)},
-                         'adopted_after': {'id': a, 'name': rule_names.get(a)}}
-                        for k, b, a in imp.adopted_changed],
-                    # 同じ放送回で採用局だけが変わる予約（消える予約・増える予約には含めない）
-                    'station_changed': [
-                        {**self._entry_brief(after[ka], existing.get(ka), rule_names),
-                         'station_before': kb[0], 'station_after': ka[0],
-                         'before': self._entry_brief(before[kb], existing.get(kb), rule_names)}
-                        for kb, ka in imp.station_changed],
-                },
+                'impact': self._impact_dict(before, after, existing, rule_names),
                 'duplicates': self._duplicates(after),
             }
+
+    def _impact_dict(self, before: dict, after: dict, existing: dict, rule_names: dict) -> dict:
+        """予約への影響範囲（変更前・変更後の予約の集合の差）。"""
+        imp = planner.impact(before, after, existing)
+        return {
+            'added': [self._entry_brief(after[k], existing.get(k), rule_names) for k in imp.added],
+            'removed': [self._entry_brief(before[k], existing.get(k), rule_names) for k in imp.removed],
+            'adopted_changed': [
+                {**self._entry_brief(after[k], existing.get(k), rule_names),
+                 'adopted_before': {'id': b, 'name': rule_names.get(b)},
+                 'adopted_after': {'id': a, 'name': rule_names.get(a)}}
+                for k, b, a in imp.adopted_changed],
+            # 同じ放送回で採用局だけが変わる予約（消える予約・増える予約には含めない）
+            'station_changed': [
+                {**self._entry_brief(after[ka], existing.get(ka), rule_names),
+                 'station_before': kb[0], 'station_after': ka[0],
+                 'before': self._entry_brief(before[kb], existing.get(kb), rule_names)}
+                for kb, ka in imp.station_changed],
+        }
 
     def _next_rule_id(self, rules: list[Rule]) -> int:
         rows = self.db.q("SELECT seq FROM sqlite_sequence WHERE name = 'rules'")
@@ -437,12 +441,13 @@ class Service:
         - performer: よく録る出演者（2回以上）が出る番組。特番らしい名前なら special とする
         - genre_new: よく録るジャンルで、番組名・説明に「新番組」とある番組
         同じ番組（連結キーが同じ）を録ったことがあるものは、録り逃しではなく別枠の再放送などとみなして除く。
-        提案の単位は放送回（planner.episode_key: 表記差を除いた番組名・開始・終了。局を問わない）。
-        - 予約済み（取消以外。束ねた元を含む）の放送と同一放送回（planner.same_broadcast: 放送時間が重なり、番組名が
-          表記差を除いて同じか、片方が片方の先頭部分で出演者が共通。局・開始・終了は問わない）なら出さない。
-          時間の重ならない時差ネットは別の放送として出す。
-        - 同じ放送回が複数局にあれば1件にまとめ、代表局を出す。代表局は予約の局選択と同じ順位
-          （設定の station_priority → 局コード）。ほかの局は other_stations に出す。
+        提案の単位は同一放送回（planner.same_broadcast: 放送時間が重なり、番組名が表記差を除いて同じか、片方が片方の
+        先頭部分で出演者が共通。局・開始・終了は問わない）。予約済みの除外と束ねは、どちらもこの判定で行う。
+        - 予約済み（取消以外。束ねた元を含む）の放送と同一放送回なら出さない。
+        - 残りを1件に束ね（planner.bundle_broadcasts）、代表局を出す。代表局は予約の局選択と同じ順位
+          （設定の station_priority → 局コード）。ほかの局・枠は other_stations に出す。代表と同一放送回のものだけを
+          束ねるので、代表を予約すると束ねたものはすべて予約済みになる。
+        - 時間の重ならない時差ネットは別の放送として出す。
         内容による集約で重複とした録音は、同じ録音を2回数えないよう根拠から除く。
         """
         hist = [h for h in self.db.history(limit=100000, status='success')
@@ -460,8 +465,7 @@ class Service:
                 genres.setdefault(g, []).append(h)
         frequent = {k: v for k, v in perf.items() if len(v) >= 2}
         top_genres = {k: v for k, v in sorted(genres.items(), key=lambda kv: -len(kv[1]))[:3] if len(v) >= 2}
-        # 予約済みの放送（予約した放送と、その予約が代わりに録る束ねた元）。判定は planner.same_broadcast
-        # （時間が重なり、番組名が表記差を除いて同じか、片方が片方の先頭部分で出演者が共通なら同一放送回）。
+        # 予約済みの放送（予約した放送と、その予約が代わりに録る束ねた元）。
         # 束ねた元は出演者を持たないので番組表から引く（番組表になければ出演者なしとして扱う）
         reserved: list[tuple] = []
         for r in self.db.reservations():
@@ -472,10 +476,6 @@ class Service:
                 bp = self.store.get((b['station'], b['start'], b['end']))
                 reserved.append(planner.broadcast_of(b['title'], b['start'], b['end'], bp.pfm if bp else ''))
 
-        def is_reserved(progs: list[Program]) -> bool:
-            cands = [planner.broadcast_of(p.title, p.start, p.end, p.pfm) for p in progs]
-            return any(planner.same_broadcast(c, k) for c in cands for k in reserved)
-        rank = planner.ranker(self.settings.station_priority)
         now = self.now_str()
 
         def evidence(rows):
@@ -505,10 +505,8 @@ class Service:
         for p in self.store.select('WHERE start > ?', (now,)):
             episodes.setdefault(planner.episode_key(p), []).append(p)
         out = []
-        for ep, progs in episodes.items():
-            if is_reserved(progs):
-                continue
-            progs.sort(key=lambda p: (rank(p.station), p.station))
+        free = [ps for ps in episodes.values() if not planner.any_same_broadcast(planner.broadcasts(ps), reserved)]
+        for progs in planner.bundle_broadcasts(free, self.settings.station_priority):
             if any(make_series_key(p.title, self.cfg.key_strip_regex) in recorded_series for p in progs):
                 continue
             # 根拠は代表局の放送から。代表局で出なければ（出演者欄の差など）ほかの局の放送から
@@ -951,10 +949,10 @@ class Service:
         return {'favorites': self.favorites, 'defaults': list(self.cfg.favorites),
                 'saved': self.db.setting('favorites') is not None}
 
-    def update_favorites(self, data) -> dict:
-        """お気に入り局を並び順ごと保存する。局一覧にある局コードのリスト（重複なし。空でもよい）。"""
+    def _station_list(self, data, name: str) -> list[str]:
+        """画面から受け取った局の並びを確かめる（局一覧にある局だけ。重複なし。空でもよい）。"""
         if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
-            raise Invalid('favorites は局コードのリスト')
+            raise Invalid(f'{name} は局コードのリスト')
         ids = [x.strip() for x in data]
         if len(set(ids)) != len(ids):
             raise Invalid('同じ局が2回ある')
@@ -962,6 +960,11 @@ class Service:
         unknown = [x for x in ids if x not in known]
         if unknown:
             raise Invalid(f'局一覧にない局: {", ".join(unknown)}')
+        return ids
+
+    def update_favorites(self, data) -> dict:
+        """お気に入り局を並び順ごと保存する。局一覧にある局コードのリスト（重複なし。空でもよい）。"""
+        ids = self._station_list(data, 'favorites')
         with self.lock:
             self.db.set_setting('favorites', ids)
         return self.favorites_settings()
@@ -971,6 +974,47 @@ class Service:
         with self.lock:
             self.db.set_setting('favorites', None)
         return self.favorites_settings()
+
+    # ---- 局の優先順位 ----
+    # 代表局評価（station_priority → 局コード）に使う局の並び。お気に入り局と同じく、画面で保存した値があればそれ、
+    # なければ service.yaml の station_priority。使うところ（予約の局選択・おすすめの代表局・録音の集約）はすべて
+    # self.settings から読むので、保存したらそこを置き換え、予約を作り直す（再起動は要らない）。
+    @property
+    def station_priority(self) -> list[str]:
+        saved = self.db.setting('station_priority')
+        return list(saved) if saved is not None else list(self.cfg.station_priority)
+
+    def station_priority_settings(self) -> dict:
+        """局の優先順位の設定。defaults は service.yaml の値、saved は画面で保存した値を使っているか。"""
+        return {'station_priority': self.station_priority, 'defaults': list(self.cfg.station_priority),
+                'saved': self.db.setting('station_priority') is not None}
+
+    def station_priority_impact(self, data) -> dict:
+        """この優先順位にしたときの予約への影響範囲（保存しない）。data が None なら service.yaml の値に戻したとき。"""
+        ids = list(self.cfg.station_priority) if data is None else self._station_list(data, 'station_priority')
+        with self.lock:
+            rules, existing = self.db.rules(), self.db.reservations()
+            after = planner.Matcher(self.store, self.now(), replace(self.settings, station_priority=ids))
+            return {'impact': self._impact_dict(
+                planner.plan(self.matcher(), rules, existing), planner.plan(after, rules, existing),
+                {r.key: r for r in existing}, {r.id: r.name for r in rules})}
+
+    def update_station_priority(self, data) -> dict:
+        """局の優先順位を並び順ごと保存し、すぐに代表局評価へ反映する。空なら局コード順だけで決まる。"""
+        with self.lock:
+            self._save_station_priority(self._station_list(data, 'station_priority'))
+        return self.station_priority_settings()
+
+    def reset_station_priority(self) -> dict:
+        """保存した優先順位を消して service.yaml の値に戻す。"""
+        with self.lock:
+            self._save_station_priority(None)
+        return self.station_priority_settings()
+
+    def _save_station_priority(self, ids: list[str] | None) -> None:
+        self.db.set_setting('station_priority', ids)
+        self.settings.station_priority = self.station_priority
+        self.regenerate()
 
     # ---- 通知 ----
     def _notify(self, event: str, subject: str, body: str) -> None:

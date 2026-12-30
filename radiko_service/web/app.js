@@ -927,7 +927,7 @@ async function viewStatus($view) {
 // ---------- 設定 ----------
 const METHOD_JA = { none: 'なし', email: 'メール', slack: 'Slack' };
 async function viewSettings($view) {
-  const [s, once, fav] = await Promise.all([api('/api/settings/notify'), api('/api/settings/once'), api('/api/settings/favorites')]);
+  const [s, once, fav, prio] = await Promise.all(['notify', 'once', 'favorites', 'station-priority'].map((k) => api('/api/settings/' + k)));
   const cur = s.settings;
   const method = h('select', {}, Object.entries(METHOD_JA).map(([k, v]) => h('option', { value: k, selected: cur.method === k }, v)));
   const onSuccess = h('input', { type: 'checkbox', checked: cur.on_success });
@@ -971,7 +971,7 @@ async function viewSettings($view) {
     await api('/api/settings/notify', { method: 'DELETE' }); toast('service.yaml の値に戻した'); await refreshPage('/settings');
   }, { class: 'danger', enabled: () => s.saved });
   const d = s.defaults;
-  fill($view, h('h2', {}, '設定'), favoritesCard(fav), onceCard(once),
+  fill($view, h('h2', {}, '設定'), favoritesCard(fav), priorityCard(prio), onceCard(once),
     h('div', { class: 'card' }, h('h3', {}, '通知'),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知方法'), method),
       h('div', { class: 'row' }, h('span', { class: 'label' }, '通知する'),
@@ -985,14 +985,15 @@ async function viewSettings($view) {
         (d.email.receiver ? `、宛先 ${d.email.receiver}` : '')) : null));
 }
 
+const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
 // お気に入り局（番組表の既定表示の局）。全局リストから追加・削除し、↑↓で並べ替えて保存する（並び順が番組表の列の順）
 function favoritesCard(fav) {
   const list = [...fav.favorites];
-  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
   const target = ['settings:favorites'];
   const save = opButton('save', target, '保存', async () => {
     await api('/api/settings/favorites', { method: 'PUT', body: { favorites: list } }); toast('保存した'); await refreshPage('/settings');
-  }, { class: 'primary', enabled: () => !same(list, fav.favorites) });
+  }, { class: 'primary', enabled: () => !sameList(list, fav.favorites) });
   const sync = () => paintOp(save);
   const editor = stationListEditor(list, sync, 'お気に入りなし（番組表は局一覧の最初の局を表示する）');
   const reset = opButton('reset', target, 'service.yaml の値に戻す', async () => {
@@ -1005,6 +1006,40 @@ function favoritesCard(fav) {
     h('div', { class: 'row' }, save, reset),
     h('p', { class: 'muted' }, (fav.saved ? 'サービスに保存した値を使っている（再起動後も保持する）。' : 'service.yaml の値（favorites）を使っている。') +
       `service.yaml の値: ${fav.defaults.join(', ') || 'なし'}`));
+}
+
+// 局の優先順位（同じ放送回が複数局にあるときの代表局）。予約の局選択にも使うので、予約が変わるなら影響範囲を示して確かめる
+function priorityCard(prio) {
+  const path = '/api/settings/station-priority';
+  const list = [...prio.station_priority];
+  const target = ['settings:station-priority'];
+  const agreed = async (body, always) => {
+    const im = (await api(path + '/preview', { method: 'POST', body })).impact;
+    const line = (x) => `・${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`;
+    const part = (label, xs, f) => (xs.length ? [`${label} ${xs.length}件`, ...xs.slice(0, 5).map(f), ...(xs.length > 5 ? [`・ほか ${xs.length - 5}件`] : [])] : []);
+    const lines = [
+      ...part('採用局が変わる', im.station_changed, (x) => `・${when(x.start, x.end)} ${stationName(x.station_before)} → ${stationName(x.station_after)} ${x.title}`),
+      ...part('増える（録音・取消済みの放送回を別の局で録り直すものを含む）', im.added, line),
+      ...part('消える', im.removed, line),
+      ...part('採用ルールが変わる', im.adopted_changed, line)];
+    const ask = [...(always ? [always] : []), ...(lines.length ? ['予約が次のように変わる:', ...lines] : [])];
+    return !ask.length || confirm(ask.join('\n'));
+  };
+  const save = opButton('save', target, '保存', async () => {
+    if (!await agreed({ station_priority: list })) return;
+    await api(path, { method: 'PUT', body: { station_priority: list } }); toast('保存した'); await refreshPage('/settings');
+  }, { class: 'primary', enabled: () => !sameList(list, prio.station_priority) });
+  const editor = stationListEditor(list, () => paintOp(save), '優先順位なし（局コードの順で決める）');
+  const reset = opButton('reset', target, 'service.yaml の値に戻す', async () => {
+    if (!await agreed({}, `局の優先順位を service.yaml の値（${prio.defaults.join(', ') || 'なし'}）に戻す`)) return;
+    await api(path, { method: 'DELETE' }); toast('service.yaml の値に戻した'); await refreshPage('/settings');
+  }, { class: 'danger', enabled: () => prio.saved });
+  return h('div', { class: 'card', id: 'station-priority' }, h('h3', {}, '局の優先順位'),
+    h('p', { class: 'muted' }, '同じ放送回が複数局にあるときに、代表にする局の順。上ほど優先し、ここにない局は局コードの順。おすすめの代表局、予約の局選択（ルールの優先局が先）、同じ内容の録音の集約に使う。'),
+    editor,
+    h('div', { class: 'row' }, save, reset),
+    h('p', { class: 'muted' }, (prio.saved ? 'サービスに保存した値を使っている（再起動後も保持する）。' : 'service.yaml の値（station_priority）を使っている。') +
+      `service.yaml の値: ${prio.defaults.join(', ') || 'なし'}`));
 }
 
 // 「この回だけ録音」の保存先とタグ。空の項目は既定値（placeholder）。artist は放送ごとの出演者で決まる

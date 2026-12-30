@@ -58,7 +58,7 @@ cp service.sample.yaml service.yaml
 | `rec_radiko_ts_sh` | `rec_radiko_ts.sh` のパス | `../rec_radiko_ts/rec_radiko_ts.sh` |
 | `db_path` | 状態を保存する SQLite のファイル | `./service_data/service.db` |
 | `favorites` | 番組表に既定で表示する局（Web UI でも変更可） | `[LFR, TBS, QRR]` |
-| `station_priority` | 同じ放送が複数局にあるときの優先順 | `[LFR, TBS, QRR, FMT, FMJ]` |
+| `station_priority` | 同じ放送が複数局にあるときの優先順（Web UI でも変更可） | `[LFR, TBS, QRR, FMT, FMJ]` |
 | `notify` | 通知の方法と送る条件（Web UI でも変更可） | `method: none` |
 | `server.port` | Web UI / API のポート | `8765` |
 | `server.api_token` | 設定すると API にトークンが必要になる | 空（認証なし） |

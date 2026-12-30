@@ -18,7 +18,8 @@
 内容による集約の自動の比較は、連結の結果・連結した元を比べない（連結は利用者の編集で、放送ごとの録音ではない）。
 
 連結後のタグ・保存先・ファイル名は先頭（最も早い開始）の録音のもの。ファイルは先頭の録音の場所に置く。
-失敗したら元のファイル・履歴は変えない（作業用の場所で作って確かめてから入れ替え、入れ替えの途中の失敗は戻す）。
+先頭の録音と同じパスに置くのが普通の使い方なので、必ず「作業用の場所に作る → 元を重複置き場へ移す → 空いた場所に置く」の順で行う。
+失敗したら元のファイル・履歴は変えず、写しも残さない（移す・戻すは files.py。集約と同じ）。
 
 二重実行: 連結（join）は1つずつ行う（join_lock）。後から来た連結は先の連結が終わるのを待ち、同じ録音の組がすでに
 1つに連結されていれば、何もせずその結果を返す（existing）。一部だけ重なる組は「連結した元」なので選べない（理由を返す）。
@@ -35,6 +36,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mutagen import File as MutagenFile
+
+from .files import Moves
 
 if TYPE_CHECKING:
     from .core import Service
@@ -99,14 +102,6 @@ def copy_tags(src: Path, dst: Path) -> None:
     for k, v in s.tags.items():
         d.tags[k] = v
     d.save()
-
-
-def move(src: Path, dst: Path) -> None:
-    """src を dst へ移す。dst に何かあれば移さない（上書きしない）。"""
-    if dst.exists():
-        raise ConcatError(f'移す先に別のファイルがある: {dst}')
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src), str(dst))
 
 
 class Concatenator:
@@ -275,17 +270,13 @@ class Concatenator:
         """元のファイルを重複置き場へ移し、連結したファイルを先頭の場所に置き、履歴を記録する。途中で失敗したら戻す。"""
         svc, db = self.svc, self.svc.db
         sources = [db.history_entry(o['id']) for o in plan['order']]
-        moved: list[tuple[Path, Path]] = []
         dest = Path(plan['filepath'])
-        placed = False
-        try:
-            for h in sources:
-                src = Path(h['filepath'])
-                dst = self.qdir / f'{h["id"]}_{src.name}'
-                move(src, dst)
-                moved.append((src, dst))
-            move(out, dest)
-            placed = True
+        with Moves() as mv:
+            moved = [(Path(h['filepath']), mv.quarantine(Path(h['filepath']), self.qdir, h['id'])) for h in sources]
+            try:
+                mv.place(out, dest)
+            except FileExistsError as e:
+                raise ConcatError(f'連結後の保存先に別のファイルがある: {dest}') from e
             now = svc.now_str()
             first, last = sources[0], max(sources, key=lambda h: h['end'])
             parts = sorted((p for h in sources for p in (h['parts'] or [
@@ -307,15 +298,6 @@ class Concatenator:
                 for h, (src, dst) in zip(sources, moved):
                     db.set_history_concat(h['id'], {**(h.get('concat') or {}), 'into': rid,
                                                     'original_path': str(src), 'moved_to': str(dst), 'joined_at': now})
-        except BaseException:
-            if placed:
-                dest.unlink(missing_ok=True)
-            for src, dst in reversed(moved):
-                try:
-                    shutil.move(str(dst), str(src))
-                except OSError:
-                    logger.exception(f'連結の失敗を戻せない: {dst} → {src}')
-            raise
         logger.info(f'連結: 履歴 {[h["id"] for h in sources]} → {rid}（{plan["method"]}）{dest}')
         return db.history_entry(rid)
 
@@ -338,36 +320,29 @@ class Concatenator:
             result = Path(h['filepath'])
             aside = work / result.name
             had_result = not h['deleted'] and result.is_file()
-            back: list[tuple[Path, Path]] = []
+            mv = Moves()
             try:
-                if had_result:
-                    shutil.move(str(result), str(aside))
-                for s in sources:
-                    c = s['concat']
-                    move(Path(c['moved_to']), Path(c['original_path']))
-                    back.append((Path(c['moved_to']), Path(c['original_path'])))
-                now = svc.now_str()
-                with db.tx():
-                    db.set_history_concat(h['id'], {**h['concat'], 'undone_at': now})
-                    if not h['deleted']:
-                        db.set_history_deleted(h['id'], {'at': now, 'by': UNDO_BY, 'path': str(result)})
+                with mv:
+                    if had_result:
+                        mv.relocate(result, aside)
                     for s in sources:
-                        c = dict(s['concat'])
-                        rec = {'into': c.pop('into'), 'joined_at': c.pop('joined_at', ''), 'undone_at': now}
-                        c.pop('original_path', None)
-                        c.pop('moved_to', None)
-                        c['returned'] = [*c.get('returned', []), rec]
-                        db.set_history_concat(s['id'], c)
-            except BaseException:
-                for q, orig in reversed(back):
-                    try:
-                        shutil.move(str(orig), str(q))
-                    except OSError:
-                        logger.exception(f'取り消しの失敗を戻せない: {orig} → {q}')
-                if had_result and aside.exists():
-                    shutil.move(str(aside), str(result))
-                raise
+                        mv.relocate(Path(s['concat']['moved_to']), Path(s['concat']['original_path']))
+                    now = svc.now_str()
+                    with db.tx():
+                        db.set_history_concat(h['id'], {**h['concat'], 'undone_at': now})
+                        if not h['deleted']:
+                            db.set_history_deleted(h['id'], {'at': now, 'by': UNDO_BY, 'path': str(result)})
+                        for s in sources:
+                            c = dict(s['concat'])
+                            rec = {'into': c.pop('into'), 'joined_at': c.pop('joined_at', ''), 'undone_at': now}
+                            c.pop('original_path', None)
+                            c.pop('moved_to', None)
+                            c['returned'] = [*c.get('returned', []), rec]
+                            db.set_history_concat(s['id'], c)
+            except FileExistsError as e:
+                raise ConcatError(f'元の場所に別のファイルがある: {e.filename}') from e
             finally:
-                shutil.rmtree(work, ignore_errors=True)
+                if not mv.stuck:        # 戻せなかった連結ファイルが残っていれば消さない
+                    shutil.rmtree(work, ignore_errors=True)
             logger.info(f'連結を取り消した: 履歴 {h["id"]} → {[s["id"] for s in sources]}')
             return {'undone': db.history_entry(h['id']), 'restored': [db.history_entry(s['id']) for s in sources]}

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from mutagen.mp4 import MP4
 
 from radiko_service import concat as concat_mod
+from radiko_service import files as files_mod
 from radiko_service.concat import ConcatError, probe
 from radiko_service.core import Invalid
 from radiko_service.models import TIME_FMT
@@ -165,14 +166,14 @@ def test_failure_changes_nothing(tmp_path, audio, monkeypatch, where):
         real_len = concat_mod.length
         monkeypatch.setattr(concat_mod, 'length', lambda p: real_len(p) / 2 if Path(p).name.startswith('joined') else real_len(p))
     elif where in ('move_second', 'place'):
-        real_move, n = concat_mod.move, {'i': 0}
+        real_move, n = files_mod.relocate, {'i': 0}
 
         def flaky(src, dst):
             n['i'] += 1
             if (where == 'move_second' and n['i'] == 2) or (where == 'place' and n['i'] == 3):
                 raise OSError('disk full')
             real_move(src, dst)
-        monkeypatch.setattr(concat_mod, 'move', flaky)
+        monkeypatch.setattr(files_mod, 'relocate', flaky)
     else:
         def broken(*a, **k):
             raise RuntimeError('db down')
@@ -188,14 +189,14 @@ def test_undo_failure_changes_nothing(tmp_path, audio, monkeypatch):
     svc, _, lfr, sbc = recorded(tmp_path, audio)
     r = svc.concat_history([lfr['id'], sbc['id']])
     before = state_of(svc, tmp_path)
-    real_move, n = concat_mod.move, {'i': 0}
+    real_move, n = files_mod.relocate, {'i': 0}
 
     def flaky(src, dst):
         n['i'] += 1
         if n['i'] == 2:
             raise OSError('disk full')
         real_move(src, dst)
-    monkeypatch.setattr(concat_mod, 'move', flaky)
+    monkeypatch.setattr(files_mod, 'relocate', flaky)
     with pytest.raises(OSError):
         svc.undo_concat(r['id'])
     assert state_of(svc, tmp_path) == before and set(listed(svc)) == {r['id']}

@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import logging
-import shutil
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +31,7 @@ from mutagen import File as MutagenFile
 
 from . import fingerprint, planner
 from .concat import is_joined, is_result
+from .files import Moves
 from .models import TIME_FMT, parse_time
 from .text import series_key as make_series_key
 
@@ -243,33 +243,31 @@ class Deduper:
         loser = db.history_entry(loser['id'])
         keeper = db.history_entry(keeper['id'])
         src = Path(loser['filepath'])
-        moved_to = ''
-        if self.cfg.action == 'move':
-            qdir = Path(self.cfg.quarantine_dir)
-            qdir.mkdir(parents=True, exist_ok=True)
-            dst = qdir / f'{loser["id"]}_{src.name}'
-            shutil.move(str(src), str(dst))
-            moved_to = str(dst)
-        now = self.svc.now_str()
-        into = {'into': keeper['id'], 'into_station': keeper['station'], 'into_start': keeper['start'],
-                'into_filepath': keeper['filepath']}
-        db.set_history_dedupe(loser['id'], {
-            **loser['dedupe'], 'state': MERGED if moved_to else DUPLICATE, **into,
-            'evidence': ev, 'keep_order': keep_order, 'original_path': str(src), 'moved_to': moved_to, 'at': now})
-        merged = [m for m in keeper['dedupe'].get('merged', []) if m['id'] != loser['id']]
-        merged.append({'id': loser['id'], 'station': loser['station'], 'start': loser['start'], 'title': loser['title']})
-        # loser に集約されていたものは keeper に付け替える（内容は loser と同じ = keeper と同じ）
-        for m in loser['dedupe'].get('merged', []):
-            child = db.history_entry(m['id'])
-            if child is None:
-                continue
-            db.set_history_dedupe(child['id'], {**child['dedupe'], **into, 'via': loser['id']})
-            merged.append(m)
-        db.set_history_dedupe(keeper['id'], {**keeper['dedupe'], 'state': KEPT, 'merged': merged})
-        if loser['dedupe'].get('state') == KEPT:
-            d = db.history_entry(loser['id'])['dedupe']
-            d.pop('merged', None)
-            db.set_history_dedupe(loser['id'], d)
+        with Moves() as mv:
+            moved_to = ''
+            if self.cfg.action == 'move':
+                moved_to = str(mv.quarantine(src, Path(self.cfg.quarantine_dir), loser['id']))
+            with db.tx():
+                now = self.svc.now_str()
+                into = {'into': keeper['id'], 'into_station': keeper['station'], 'into_start': keeper['start'],
+                        'into_filepath': keeper['filepath']}
+                db.set_history_dedupe(loser['id'], {
+                    **loser['dedupe'], 'state': MERGED if moved_to else DUPLICATE, **into,
+                    'evidence': ev, 'keep_order': keep_order, 'original_path': str(src), 'moved_to': moved_to, 'at': now})
+                merged = [m for m in keeper['dedupe'].get('merged', []) if m['id'] != loser['id']]
+                merged.append({'id': loser['id'], 'station': loser['station'], 'start': loser['start'], 'title': loser['title']})
+                # loser に集約されていたものは keeper に付け替える（内容は loser と同じ = keeper と同じ）
+                for m in loser['dedupe'].get('merged', []):
+                    child = db.history_entry(m['id'])
+                    if child is None:
+                        continue
+                    db.set_history_dedupe(child['id'], {**child['dedupe'], **into, 'via': loser['id']})
+                    merged.append(m)
+                db.set_history_dedupe(keeper['id'], {**keeper['dedupe'], 'state': KEPT, 'merged': merged})
+                if loser['dedupe'].get('state') == KEPT:
+                    d = db.history_entry(loser['id'])['dedupe']
+                    d.pop('merged', None)
+                    db.set_history_dedupe(loser['id'], d)
         logger.info(f'集約: 履歴 {loser["id"]}（{loser["station"]} {loser["start"]}）を {keeper["id"]}'
                     f'（{keeper["station"]} {keeper["start"]}）に。BER {ev.get("ber")} 一致 {ev.get("match_ratio")}')
 
@@ -285,23 +283,25 @@ class Deduper:
                 raise ValueError('集約した録音ではない')
             if h['deleted']:
                 raise ValueError(f'移したファイルは削除済み（{h["deleted"]["at"]}）。集約は取り消せない')
-            if d.get('moved_to'):
-                src, dst = Path(d['moved_to']), Path(d['original_path'])
-                if not src.is_file():
-                    raise ValueError(f'移したファイルがない: {src}')
-                if dst.exists():
-                    raise ValueError(f'元の場所に別のファイルがある: {dst}')
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), str(dst))
-            db.set_history_dedupe(h['id'], {**d, 'state': RESTORED, 'restored_at': self.svc.now_str()})
-            keeper = db.history_entry(d['into'])
-            if keeper is not None:
-                kd = keeper['dedupe']
-                kd['merged'] = [m for m in kd.get('merged', []) if m['id'] != h['id']]
-                if not kd['merged']:
-                    kd.pop('merged')
-                    kd.pop('state', None)
-                db.set_history_dedupe(keeper['id'], kd)
+            with Moves() as mv:
+                if d.get('moved_to'):
+                    src, dst = Path(d['moved_to']), Path(d['original_path'])
+                    if not src.is_file():
+                        raise ValueError(f'移したファイルがない: {src}')
+                    try:
+                        mv.relocate(src, dst)
+                    except FileExistsError as e:
+                        raise ValueError(f'元の場所に別のファイルがある: {dst}') from e
+                with db.tx():
+                    db.set_history_dedupe(h['id'], {**d, 'state': RESTORED, 'restored_at': self.svc.now_str()})
+                    keeper = db.history_entry(d['into'])
+                    if keeper is not None:
+                        kd = keeper['dedupe']
+                        kd['merged'] = [m for m in kd.get('merged', []) if m['id'] != h['id']]
+                        if not kd['merged']:
+                            kd.pop('merged')
+                            kd.pop('state', None)
+                        db.set_history_dedupe(keeper['id'], kd)
             return db.history_entry(history_id)
 
     def _delete(self, h: dict, path: str, by: str) -> None:

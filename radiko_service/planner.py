@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Iterable, Protocol
 
-from . import conditions
+from . import conditions, cut
 from .config import DEFAULT_STATION_PRIORITY
 from .models import (BroadcastKey, Program, Reservation, Rule, RES_OPEN_STATES, RES_SCHEDULED,
                      TIME_FMT, parse_time)
@@ -86,8 +86,13 @@ class Entry:
     def source(self) -> tuple:
         """採用元の同一性。連結判定と採用変更の判定に使う。"""
         if self.snapshot is not None:
-            return ('snapshot', json.dumps(self.snapshot, sort_keys=True, ensure_ascii=False))
+            return snapshot_source(self.snapshot)
         return ('rule', self.adopted.id if self.adopted else None)
+
+
+def snapshot_source(snapshot: dict) -> tuple:
+    """写しの同一性。後から足したルール項目がない以前の写しも、既定値を補って同じ設定なら同じとする。"""
+    return ('snapshot', json.dumps(Rule.from_dict(snapshot).to_dict(), sort_keys=True, ensure_ascii=False))
 
 
 def adoption_order(rule: Rule) -> tuple:
@@ -394,6 +399,12 @@ def render_group(group: list[Item], s: Settings) -> dict:
                   title_key=make_title_key(first.title, s.key_strip_regex), station=first.key[0])
 
 
+def group_cut(group: list[Item]) -> dict | None:
+    """まとまりの残す範囲（指定がなければ None）。範囲は連結後のファイル全体に対するもの（cut.py）なので、長さは枠の合計。"""
+    seconds = sum((parse_time(it.key[2]) - parse_time(it.key[1])).total_seconds() for it in group)
+    return cut.preview(group[0].rule.keep_range, seconds)
+
+
 def items_from_entries(entries: dict[BroadcastKey, Entry]) -> list[Item]:
     return [Item(key=e.key, source=e.source, rule=e.adopted,
                  title=e.program.title if e.program else e.adopted.name,
@@ -405,7 +416,7 @@ def items_from_reservations(reservations: list[Reservation], rules_by_id: dict[i
     out = []
     for r in reservations:
         if r.snapshot is not None:
-            rule, source = Rule.from_dict(r.snapshot), ('snapshot', json.dumps(r.snapshot, sort_keys=True, ensure_ascii=False))
+            rule, source = Rule.from_dict(r.snapshot), snapshot_source(r.snapshot)
         elif r.adopted_rule_id in rules_by_id:
             rule, source = rules_by_id[r.adopted_rule_id], ('rule', r.adopted_rule_id)
         else:

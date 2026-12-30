@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from . import conditions, planner, templates
+from . import conditions, cut, planner, templates
 from .concat import ConcatError, Concatenator, is_result
 from .dedupe import DUPLICATE, MERGED, Deduper
 from .config import Config
@@ -68,6 +68,7 @@ class Service:
         self._fetching: list[str] = []
         self.deduper = Deduper(self)
         self.concatenator = Concatenator(self)
+        self.cutter = cut.Cutter(self)
 
     def now(self) -> datetime:
         return self.clock()
@@ -259,6 +260,10 @@ class Service:
             raise Invalid('priority は整数')
         if not isinstance(rule.bundle_overlaps, bool):
             raise Invalid('bundle_overlaps は true / false')
+        try:
+            cut.validate_range(rule.keep_range)
+        except ValueError as e:
+            raise Invalid(str(e)) from e
 
     def rule_from_input(self, data: dict, base: Rule | None = None) -> Rule:
         data = {k: v for k, v in data.items() if k not in ('id', 'created_at', 'updated_at')}
@@ -386,6 +391,7 @@ class Service:
             if g:
                 tags = planner.render_group(g, self.settings)
                 d['output'] = {**tags, 'path': f"{tags['storage_dir']}/{tags['filename']}"}
+                d['keep_range'] = planner.group_cut(g)
                 d['concat'] = [key_dict(it.key) | {'title': it.title} for it in g] if len(g) > 1 else None
                 d['concat_head'] = g[0].key == p.key
             out.append(d)
@@ -668,6 +674,7 @@ class Service:
             for g in planner.group_items(planner.items_from_reservations(res, rules), self.settings):
                 parts = [by_key[it.key] for it in g]
                 out.append({'parts': parts, 'rule': g[0].rule, 'tags': planner.render_group(g, self.settings),
+                            'keep_range': planner.group_cut(g),
                             'record_at': self.settings.record_at(parts[-1].end),
                             'deadline': self.settings.deadline(parts[0].start)})
         out.sort(key=lambda j: (j['parts'][0].start, j['parts'][0].station))
@@ -691,6 +698,7 @@ class Service:
                 'rule': self._rule_ref(j['rule'].id, j['rule'].name, names),
                 'detached': first.snapshot is not None,
                 'output': {**j['tags'], 'path': f"{j['tags']['storage_dir']}/{j['tags']['filename']}"},
+                'keep_range': j['keep_range'],
                 'record_at': j['record_at'].strftime(TIME_FMT),
                 'deadline': j['deadline'].strftime(TIME_FMT),
                 'attempts': first.attempts, 'last_error': first.last_error, 'next_attempt_at': first.next_attempt_at,
@@ -708,14 +716,16 @@ class Service:
                         c.recording.timeout_minutes, c.fetch.timeout_seconds)
 
     def recover(self) -> int:
-        """起動時: 録音中のまま止まった予約を予約中に戻す（再試行される）。"""
+        """起動時: 録音中のまま止まった予約を予約中に戻す（再試行される）。録音後の切り出しの前に止まったものは切り出す。"""
         with self.lock:
             stuck = self.db.reservations('WHERE state = ?', (RES_RECORDING,))
             for r in stuck:
                 r.state = RES_SCHEDULED
                 r.last_error = r.last_error or 'サービス停止で録音が中断された'
                 self.db.save_reservation(r, self.now_str())
-            return len(stuck)
+        for hid in self.cutter.pending():
+            self.cutter.run(hid)
+        return len(stuck)
 
     def expire(self) -> int:
         """聴取期限（再試行の締め切り）を過ぎた予約を失敗として確定する。"""
@@ -850,6 +860,17 @@ class Service:
         """連結を取り消す（元のファイルを元の場所に戻し、連結したファイルを消す）。"""
         return self._concat_call(self.concatenator.undo, history_id)
 
+    # ================= 切り出し（cut.py。ルールの残す範囲） =================
+
+    def undo_cut(self, history_id: int) -> dict:
+        """切り出しを元に戻す（切り出し前の元のファイルを元の場所に戻し、切り出したファイルを消す）。"""
+        try:
+            return self.cutter.undo(history_id)
+        except LookupError as e:
+            raise NotFound(str(e)) from e
+        except (ValueError, cut.CutError) as e:
+            raise Invalid(str(e)) from e
+
     # ================= 再録音 =================
     # 録音履歴の放送をもう一度録音する。予約（放送ごと）を予約中に戻すだけで、録音・再試行・締め切り・
     # 履歴・集約は通常の予約と同じ。由来は「この回だけ」と同じく写しで持たせ、予約生成で一致するルールが
@@ -890,7 +911,7 @@ class Service:
             st = self._rerecord_state(h, self.db.latest_history_ids(), self.now())
             if not st['available']:
                 raise Invalid(f'再録音できない: {st["reason"]}')
-            # 写し: 前回と同じ保存先・タグ（記録した値をそのまま使う。% は strftime で解釈されないようにする）
+            # 写し: 前回と同じ保存先・タグ・残す範囲（記録した値をそのまま使う。% は strftime で解釈されないようにする）
             t = h.get('tags') or {}
             lit = lambda v: (v or '').replace('%', '%%')  # noqa: E731
             template = {k: lit(t.get(k)) for k in ('album', 'title', 'storage_dir') if t.get(k)}
@@ -899,7 +920,7 @@ class Service:
             snap = Rule(name=f'再録音: {h["rule_name"] or h["title"]}',
                         condition={'and': [{'field': 'station', 'op': 'exact', 'value': h['station']},
                                            {'field': 'title', 'op': 'exact', 'value': h['title']}]},
-                        template=template, series_key=h['title'])
+                        template=template, series_key=h['title'], keep_range=h['cut'].get('range'))
             self._validate_rule(snap)
             now = self.now_str()
             parts = h['parts'] or [{'station': h['station'], 'start': h['start'], 'end': h['end'], 'title': h['title']}]
@@ -932,6 +953,8 @@ class Service:
             'parts': [{'station': p.station, 'start': p.start, 'end': p.end, 'title': p.title} for p in parts],
             # 設定したタグと保存先（失敗なら設定する予定だったもの）
             'tags': {k: job['tags'][k] for k in ('artist', 'album', 'title', 'filename', 'storage_dir')},
+            # 録音に成功したら、この範囲に切り出す（cut.Cutter.run）
+            'cut': {'range': rule.keep_range} if rule.keep_range else {},
             'finished_at': self.now_str(),
         }
 
@@ -942,6 +965,7 @@ class Service:
                 self.db.save_reservation(p, self.now_str())
             h = self._history(job, 'success', filepath=str(path))
             h['id'] = self.db.add_history(h)
+        h['cut'] = self.cutter.run(h['id'])
         self._notify(SUCCESS, f'録音完了: {h["title"]}', self._describe(h))
         return h
 
@@ -1158,6 +1182,11 @@ class Service:
             # 保存先の次の行から、ファイルに書いたタグ（Recorder._tag で書く項目）
             tags = h.get('tags') or {}
             lines += [f'{k}: {tags.get(k, "")}' for k in ('album', 'title', 'artist')]
+        c = h.get('cut') or {}
+        if 'made_at' in c:
+            lines.append(f'残した範囲: {cut.describe_range(c["range"])}（元の録音: {c["moved_to"]}）')
+        elif 'reason' in c:
+            lines.append(f'切り出していない（全部残した）: {c["reason"]}')
         if h.get('reason'):
             lines.append(f'理由: {h["reason"]}')
         return '\n'.join(lines)
@@ -1172,6 +1201,7 @@ class Service:
                  'rerecord': self._rerecord_state(h, latest, now),
                  'mergeable': not self.deduper.mergeable(h),
                  'join': self._join_state(h),
+                 'uncut': self._uncut_state(h),
                  'audio': self._audio_state(h)}
                 for h in self.db.history(**kw)]
 
@@ -1183,6 +1213,10 @@ class Service:
             undo = self.concatenator.undoable(h)
             out['undo'] = {'available': not undo, 'reason': undo}
         return out
+
+    def _uncut_state(self, h: dict) -> dict:
+        why = self.cutter.undoable(h)
+        return {'available': not why, 'reason': why}
 
     def _audio_state(self, h: dict) -> dict:
         path, why = self.deduper.current_file(h)

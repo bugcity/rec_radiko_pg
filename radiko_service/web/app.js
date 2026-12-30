@@ -345,6 +345,7 @@ async function viewUpcoming($view) {
       h('div', { class: 'muted' }, `ルール: ${u.rule.name} / 録音: ${when(u.record_at)}以降 / 期限: ${when(u.deadline)}`),
       h('div', { class: 'muted' }, '保存先: ', u.output.path),
       tagLine(u.output, 'タグ'),
+      keepRangeLine(u.keep_range),
       u.parts.length > 1 ? h('ul', { class: 'muted' }, u.parts.map((p) => h('li', {}, `${hm(p.start)}-${hm(p.end)} ${p.title}`))) : null,
       bundledList(u.bundled),
       u.last_error ? h('div', { class: 'muted' }, badge('failed', `${u.attempts}回失敗`), ' ', u.last_error, u.next_attempt_at ? ` / 次回 ${when(u.next_attempt_at)}` : '') : null,
@@ -353,6 +354,14 @@ async function viewUpcoming($view) {
   fill($view, h('h2', {}, `予約予定（${list.length}件）`),
     h('div', { class: 'row' }, h('label', {}, h('input', { type: 'checkbox', checked: all, onchange: (e) => go('#/upcoming?cancelled=' + (e.target.checked ? '1' : '0')) }), ' 取り消したものも表示')),
     items.length ? items : h('p', { class: 'muted' }, '予約はない'));
+}
+
+// 残す範囲（ルールの keep_range）。warning は切り出せない見込みの理由（dry-run・予約予定でサーバーが付ける）
+function rangeText(r) { return `${r.start}分〜${r.end}分`; }
+function keepRangeLine(r) {
+  if (!r) return null;
+  return h('div', { class: 'muted keep-range' }, badge('changed', `残す範囲 ${rangeText(r)}`), ' 録音後にこの範囲だけ切り出す（元の録音は重複置き場へ）',
+    r.warning ? h('div', {}, badge('warn', '切り出せない見込み'), ` ${r.warning}。このままなら切り出さずに全部残す`) : null);
 }
 
 // ---------- ルール一覧 ----------
@@ -364,7 +373,7 @@ async function viewRules($view) {
       const last = r.last_recorded_at;
       const stale = last && (dt(META.now) - dt(last)) / 86400000 > staleDays;
       return h('div', { class: 'card item', onclick: () => go(`#/rules/${r.id}`) },
-        h('div', { class: 'row' }, h('b', {}, r.name), r.enabled ? null : badge('cancelled', '無効'), r.priority ? badge('', `優先度 ${r.priority}`) : null),
+        h('div', { class: 'row' }, h('b', {}, r.name), r.enabled ? null : badge('cancelled', '無効'), r.priority ? badge('', `優先度 ${r.priority}`) : null, r.keep_range ? badge('changed', `残す範囲 ${rangeText(r.keep_range)}`) : null),
         h('div', { class: 'muted' }, r.description),
         h('div', { class: 'row muted' },
           `予約 ${r.upcoming_count}件`, r.next_start ? ` / 次回 ${when(r.next_start)}` : '',
@@ -480,7 +489,7 @@ async function viewRuleEdit(id, $view) {
   let rule;
   if (!isNew) rule = await api(`/api/rules/${id}`);
   else if (q.station) rule = await api('/api/rules/propose', { method: 'POST', body: { station: q.station, start: q.start, end: q.end } });
-  else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, bundle_overlaps: false, enabled: true, active_from: stamp(dt(META.now)) };
+  else rule = { name: '', condition: { and: [{ field: 'title', op: 'contains', value: '' }] }, template: {}, series_key: '', preferred_stations: [], priority: 0, bundle_overlaps: false, keep_range: null, enabled: true, active_from: stamp(dt(META.now)) };
   delete rule.id; delete rule.created_at; delete rule.updated_at;
   rule.preferred_stations = rule.preferred_stations || [];
 
@@ -513,6 +522,15 @@ async function viewRuleEdit(id, $view) {
   const inp = (label, get, set, attrs = {}) => h('label', {}, label, h('input', { value: get() ?? '', oninput: (e) => { set(e.target.value); changed(); }, ...attrs }));
   rule.template = rule.template || {};
   const tmpl = (k, ph) => inp(k, () => rule.template[k], (v) => { if (v) rule.template[k] = v; else delete rule.template[k]; }, { placeholder: ph });
+  // 残す範囲: 両方空なら指定なし（全部残す）。片方だけ・開始 >= 終了などの不正はサーバーが dry-run でエラーにし、保存できない
+  const rangeInput = (k, label) => h('input', { type: 'number', min: 0, step: 'any', name: `keep_${k}`, 'aria-label': `残す範囲の${label}（分）`,
+    value: (rule.keep_range || {})[k] ?? '', oninput: () => {
+      const [start, end] = [keepStart, keepEnd].map((i) => (i.value === '' && !i.validity.badInput ? null : i.valueAsNumber));
+      rule.keep_range = start === null && end === null ? null : { start, end };
+      changed();
+    } });
+  const keepStart = rangeInput('start', '開始');
+  const keepEnd = rangeInput('end', '終了');
   const past = h('input', { type: 'checkbox', checked: !rule.active_from, onchange: (e) => { rule.active_from = e.target.checked ? '' : (isNew ? stamp(dt(META.now)) : rule.active_from || stamp(dt(META.now))); af.value = rule.active_from; changed(); } });
   const af = h('input', { value: rule.active_from || '', placeholder: 'YYYYMMDDHHMMSS', oninput: (e) => { rule.active_from = e.target.value; past.checked = !e.target.value; changed(); } });
 
@@ -549,6 +567,7 @@ async function viewRuleEdit(id, $view) {
         bundledList(m.bundled, 'この放送1件に束ねる'),
         m.also_matched_by && m.also_matched_by.length ? h('div', { class: 'muted' }, '他の由来: ', m.also_matched_by.map((x) => x.name).join(', ')) : null,
         m.output && m.concat_head !== false ? h('div', { class: 'muted' }, '保存先: ', m.output.path, ` / artist: ${m.output.artist} / album: ${m.output.album} / title: ${m.output.title}`) : null,
+        m.concat_head !== false ? keepRangeLine(m.keep_range) : null,
         m.concat ? h('div', { class: 'muted' }, m.concat_head ? `${m.concat.length}枠を連結: ` : '前の枠と連結: ', m.concat.map((c) => `${hm(c.start)}-${hm(c.end)}`).join(', ')) : null)));
   }
 
@@ -582,6 +601,9 @@ async function viewRuleEdit(id, $view) {
         h('h3', {}, '保存先とタグ'),
         h('div', { class: 'muted' }, 'artist は放送ごとの出演者で決まる（ルールでは設定しない）。strftime 書式と {pfm} {radiko_title} {title_key} {station} {artist}（その放送の出演者） {album} {title} が使える。空欄は既定値。'),
         h('div', { class: 'grid2' }, tmpl('album', '{title_key}'), tmpl('title', '{title_key}'), tmpl('filename', '{title_key}_%Y%m%d'), tmpl('storage_dir', '{title_key}')),
+        h('h3', {}, '残す範囲'),
+        h('div', { class: 'muted' }, '録音した後、この範囲だけを切り出して保存する（番組の中のコーナーだけ残すときなど）。放送開始からの分で、枠を連結して録るときは連結した全体の先頭から数える。空欄なら全部残す。切り出す前の録音は重複置き場へ移し、保存期間のあいだは録音履歴から元に戻せる。'),
+        h('div', { class: 'row keep-range-edit' }, '開始', keepStart, '分 〜 終了', keepEnd, '分'),
         h('h3', {}, '詳細'),
         h('div', { class: 'grid2' },
           inp('連結キー (series_key)', () => rule.series_key, (v) => { rule.series_key = v; }, { placeholder: '空なら番組名から' }),
@@ -713,6 +735,7 @@ function askDeleteFile(x) {
     d.state === 'merged' ? h('p', { class: 'muted' }, `重複置き場のファイル。残した録音（履歴 #${d.into}）は削除しない。削除すると集約を取り消せなくなる。`) : null,
     ((x.concat || {}).sources || []).length ? h('p', { class: 'muted' }, `連結した元の録音（${x.concat.sources.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、連結を取り消せば元の場所に戻る）。`) : null,
     d.state === 'kept' ? h('p', { class: 'muted' }, `この録音に集約した重複（${d.merged.map((m) => '#' + m.id).join(', ')}）のファイルは削除しない（重複置き場に残り、保存期間を過ぎると削除される）。`) : null,
+    (x.uncut || {}).available ? h('p', { class: 'muted' }, '切り出す前の録音は削除しない（重複置き場に残り、「切り出しを元に戻す」で戻せる）。') : null,
     h('p', {}, '削除したファイルは元に戻せない。履歴は残り、削除したことが表示される。'),
     h('div', { class: 'row' }, ok, dismissButton()));
 }
@@ -840,6 +863,30 @@ function concatInfo(x) {
     u.available ? h('div', { class: 'row' }, undo) : h('div', { class: 'muted' }, '連結を取り消せない: ', u.reason));
 }
 
+// 残す範囲への切り出し（history.cut）。切り出せなければ全部残し、理由を出す
+function cutInfo(x) {
+  const c = x.cut || {};
+  if (c.reason) return h('div', { class: 'muted' }, badge('warn', '切り出していない'), ` 残す範囲 ${rangeText(c.range)}: ${c.reason}。録音は全部残した`);
+  if (!c.made_at) return null;
+  if (c.undone_at) return h('div', { class: 'muted' }, `残す範囲（${rangeText(c.range)}）への切り出しを元に戻した（${when(c.undone_at)}）`);
+  const u = x.uncut || {};
+  const undo = opButton('undo-cut', recTargets([x]), '切り出しを元に戻す', () => {
+    const ok = opButton('undo-cut', recTargets([x]), '元に戻す', async (btn) => {
+      await api(`/api/history/${x.id}/undo-cut`, { method: 'POST' }); closeModal(btn); toast('切り出す前の録音に戻した');
+    }, { class: 'primary', refresh: true });
+    openModal(h('h2', {}, '切り出しを元に戻す'),
+      h('p', {}, `#${x.id} ${when(x.start, x.end)} ${stationName(x.station)} ${x.title}`),
+      h('p', {}, `切り出す前の録音を元の場所に戻す: ${c.moved_to} → ${x.filepath}`),
+      h('p', { class: 'muted' }, '切り出したファイルは削除する。'),
+      h('div', { class: 'row' }, ok, dismissButton()));
+  });
+  const min = (s) => `${Math.round(s / 6) / 10}分`;
+  return h('div', { class: 'card' },
+    h('div', {}, badge('changed', `残す範囲 ${rangeText(c.range)}`), ` を切り出した（${min(c.seconds[0])} → ${min(c.seconds[1])}）`),
+    h('div', { class: 'muted' }, c.original_deleted ? `切り出す前の録音は${when(c.original_deleted.at)}に削除した（重複置き場の保存期間）` : `切り出す前の録音は重複置き場: ${c.moved_to}`),
+    u.available ? h('div', { class: 'row' }, undo) : c.original_deleted ? null : h('div', { class: 'muted' }, '元に戻せない: ', u.reason));
+}
+
 // 録音履歴の表示件数の選択肢（先頭が既定）
 const HISTORY_LIMITS = [10, 50, 100, 200];
 
@@ -892,6 +939,7 @@ async function viewHistory($view) {
         x.status === 'success' && !x.mergeable && !j.available && !(x.deleted || {}).at ? h('div', { class: 'muted' }, '集約・連結に選べない: ', j.reason) : null,
         deletedInfo(x),
         audioInfo(x),
+        cutInfo(x),
         concatInfo(x),
         dedupeInfo(x),
         rerecordInfo(x));

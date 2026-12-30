@@ -236,6 +236,11 @@ def create_app(svc: Service, run_scheduler: bool = False) -> FastAPI:
         """連結を取り消す（元のファイルを元の場所に戻し、連結したファイルを消す）。"""
         return svc.undo_concat(history_id)
 
+    @app.post('/api/history/{history_id}/undo-cut')
+    def undo_cut(history_id: int):
+        """残す範囲への切り出しを元に戻す（重複置き場の元のファイルを元の場所に戻し、切り出したファイルを消す）。"""
+        return svc.undo_cut(history_id)
+
     @app.post('/api/history/{history_id}/rerecord')
     def rerecord(history_id: int):
         """録音履歴の放送を再録音する（タイムフリーの聴取期限内のみ）。"""

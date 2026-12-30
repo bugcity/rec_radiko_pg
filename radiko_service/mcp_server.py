@@ -73,12 +73,14 @@ def build(client: httpx.Client | None = None) -> MCPServer:
     def dry_run_rule(rule: dict | None = None, rule_id: int | None = None, remove: bool = False) -> dict:
         """ルールを確定する前の結果を返す。確定前に必ず呼び、利用者に見せる。
         - 追加: rule に新しいルール（name, condition 必須。template, series_key, preferred_stations, priority,
-          bundle_overlaps, enabled, active_from は任意）
+          bundle_overlaps, keep_range, enabled, active_from は任意）
+          keep_range は残す範囲 {"start": 分, "end": 分}（放送開始からの分）。録音後にその範囲だけ切り出す。null・省略なら全部残す
         - 変更: rule_id と、rule に変える項目だけ
         - 削除: rule_id と remove=true
         戻り値: matches（一致した放送、status: adopted=このルールで録る / other_rule_adopted=他ルールの設定で録る /
         station_not_selected=同じ放送回を別局で録る / bundled=時間の重なる最長の放送に束ねた（bundled_into が束ね先）、
-        bundled=この放送に束ねた元、output.path=保存先、concat=連結）、
+        bundled=この放送に束ねた元、output.path=保存先、concat=連結、
+        keep_range=録音後に切り出す範囲（連結するなら連結後の全体に対する分。warning があれば切り出せず全部残る見込み））、
         impact（added/removed/adopted_changed/station_changed。station_changed は同じ放送回で採用局だけが変わる予約で、
         station_before → station_after。added/removed には含めない）、duplicates（同じ放送回を複数局で録る競合）。"""
         body: dict = {'replace_id': rule_id, 'remove': remove}
@@ -121,7 +123,8 @@ def build(client: httpx.Client | None = None) -> MCPServer:
     def _brief_job(u: dict) -> dict:
         return {'reservation_ids': [p['id'] for p in u['parts']], 'station': u['station'], 'start': u['start'],
                 'end': u['end'], 'title': u['title'], 'state': u['state'], 'rule': u['rule']['name'],
-                'detached': u['detached'], 'path': u['output']['path'], 'record_at': u['record_at'],
+                'detached': u['detached'], 'path': u['output']['path'], 'keep_range': u['keep_range'],
+                'record_at': u['record_at'],
                 'parts': len(u['parts']), 'last_error': u['last_error'],
                 'bundled': [{k: b[k] for k in ('station', 'start', 'end', 'title', 'reason')} for b in u['bundled']]}
 
@@ -164,7 +167,9 @@ def build(client: httpx.Client | None = None) -> MCPServer:
         audio は録音ファイルの今の場所（available、path。重複として移した録音は移した先、再生できなければ reason）。再生・録音ファイルの削除は Web UI の録音履歴で行う。
         concat は録音の連結（集約とは別。別の部分の録音を開始順に1ファイルにつないだもの）の記録: sources があれば連結した録音
         （元の録音の一覧。元のファイルは重複置き場）。join は連結に選べるか（available / reason）と、連結した録音なら取り消せるか（undo）。
-        連結・取り消しは Web UI の録音履歴で行う。"""
+        連結・取り消しは Web UI の録音履歴で行う。
+        cut はルールの残す範囲への切り出しの記録: made_at があれば range（分）だけを残し、元の録音は moved_to（重複置き場）にある。
+        reason があれば切り出せずに全部残した。undone_at があれば元に戻した。元に戻す操作は Web UI の録音履歴で行う（uncut が可否）。"""
         params = {'limit': limit} | ({'status': status} if status else {}) | ({'rule_id': rule_id} if rule_id else {})
         return api('GET', '/api/history', params=params)
 

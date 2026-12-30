@@ -113,6 +113,8 @@
 - 保存先とタグは現行のテンプレート方式（artist/album/title/filename/storage_dir、strftime と埋め込み）を引き継ぐ
   - 2026-12-28 ユーザー決定: artist はルールで設定しない。ゲストが変わるので放送ごとの出演者から決める。移行で固定された artist は外す
 
+- 2026-12-31 ユーザー決定: ルールに「残す範囲（開始◯分〜終了◯分）」を持たせ、録音後にその範囲だけを切り出して保存する。未指定なら全部残す。切り出し前の元ファイルは重複置き場へ移す
+
 - MCP ツール: search_programs / dry_run_rule / list_rules / add_rule / update_rule / remove_rule / list_upcoming / cancel_reservation / recording_history / recommendations
   - 2026-12-28 ユーザー決定で reserve_once（この回だけ予約）を追加（docs/QUESTIONS.md）
 

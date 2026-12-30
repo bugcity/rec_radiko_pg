@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS rules (
     preferred_stations TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 0,
     bundle_overlaps INTEGER NOT NULL DEFAULT 0,
+    -- 残す範囲（JSON）。NULL なら全部残す。cut.py
+    keep_range TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     active_from TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -112,6 +114,8 @@ CREATE TABLE IF NOT EXISTS history (
     deleted TEXT NOT NULL DEFAULT '{}',
     -- 録音履歴の連結の記録（連結の結果: sources / 連結した元: into）。concat.Concatenator
     concat TEXT NOT NULL DEFAULT '{}',
+    -- 残す範囲への切り出しの記録（範囲のない録音は空）。cut.Cutter
+    cut TEXT NOT NULL DEFAULT '{}',
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_finished ON history(finished_at);
@@ -126,12 +130,14 @@ CREATE TABLE IF NOT EXISTS health (
 # 既存の DB に後から足した列（CREATE TABLE IF NOT EXISTS では足されないため）
 ADDED_COLUMNS = (
     ('rules', 'bundle_overlaps', 'INTEGER NOT NULL DEFAULT 0'),
+    ('rules', 'keep_range', 'TEXT'),
     ('reservations', 'bundled', "TEXT NOT NULL DEFAULT '[]'"),
     ('history', 'tags', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'dedupe', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'previous_id', 'INTEGER'),
     ('history', 'deleted', "TEXT NOT NULL DEFAULT '{}'"),
     ('history', 'concat', "TEXT NOT NULL DEFAULT '{}'"),
+    ('history', 'cut', "TEXT NOT NULL DEFAULT '{}'"),
     *(('programs', f'n_{f}', "TEXT NOT NULL DEFAULT ''") for f in ('title', 'pfm', 'desc', 'station', 'weekday', 'time')),
 )
 
@@ -254,7 +260,9 @@ class Database:
             id=row['id'], name=row['name'], condition=json.loads(row['condition']),
             template=json.loads(row['template']), series_key=row['series_key'],
             preferred_stations=json.loads(row['preferred_stations']), priority=row['priority'],
-            bundle_overlaps=bool(row['bundle_overlaps']), enabled=bool(row['enabled']), active_from=row['active_from'],
+            bundle_overlaps=bool(row['bundle_overlaps']),
+            keep_range=json.loads(row['keep_range']) if row['keep_range'] else None,
+            enabled=bool(row['enabled']), active_from=row['active_from'],
             created_at=row['created_at'], updated_at=row['updated_at'])
 
     def rules(self) -> list[Rule]:
@@ -268,10 +276,10 @@ class Database:
         with self.tx() as c:
             cur = c.execute(
                 'INSERT INTO rules (name, condition, template, series_key, preferred_stations, priority, bundle_overlaps,'
-                ' enabled, active_from, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                ' keep_range, enabled, active_from, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                 (rule.name, json.dumps(rule.condition, ensure_ascii=False), json.dumps(rule.template, ensure_ascii=False),
                  rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.bundle_overlaps),
-                 int(rule.enabled),
+                 json.dumps(rule.keep_range) if rule.keep_range else None, int(rule.enabled),
                  rule.active_from, now, now))
             return int(cur.lastrowid)
 
@@ -279,10 +287,10 @@ class Database:
         with self.tx() as c:
             c.execute(
                 'UPDATE rules SET name=?, condition=?, template=?, series_key=?, preferred_stations=?, priority=?,'
-                ' bundle_overlaps=?, enabled=?, active_from=?, updated_at=? WHERE id=?',
+                ' bundle_overlaps=?, keep_range=?, enabled=?, active_from=?, updated_at=? WHERE id=?',
                 (rule.name, json.dumps(rule.condition, ensure_ascii=False), json.dumps(rule.template, ensure_ascii=False),
                  rule.series_key, json.dumps(rule.preferred_stations), rule.priority, int(rule.bundle_overlaps),
-                 int(rule.enabled),
+                 json.dumps(rule.keep_range) if rule.keep_range else None, int(rule.enabled),
                  rule.active_from, now, rule.id))
 
     def delete_rule(self, rule_id: int) -> None:
@@ -353,13 +361,14 @@ class Database:
                              (h['station'], h['start'], h['end'])).fetchone()[0] if previous else None
             cur = c.execute(
                 'INSERT INTO history (reservation_ids, station, start, end, title, pfm, genre, rule_id, rule_name, status,'
-                ' reason, filepath, attempts, parts, tags, previous_id, finished_at)'
-                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ' reason, filepath, attempts, parts, tags, cut, previous_id, finished_at)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (json.dumps(h['reservation_ids']), h['station'], h['start'], h['end'], h['title'], h.get('pfm', ''),
                  h.get('genre', ''),
                  h.get('rule_id'), h.get('rule_name', ''), h['status'], h.get('reason', ''), h.get('filepath', ''),
                  h.get('attempts', 0), json.dumps(h.get('parts', []), ensure_ascii=False),
-                 json.dumps(h.get('tags', {}), ensure_ascii=False), prev, h['finished_at']))
+                 json.dumps(h.get('tags', {}), ensure_ascii=False),
+                 json.dumps(h.get('cut', {}), ensure_ascii=False), prev, h['finished_at']))
             return int(cur.lastrowid)
 
     def history(self, limit: int = 100, offset: int = 0, status: str | None = None,
@@ -380,7 +389,7 @@ class Database:
     @staticmethod
     def _history_row(r) -> dict:
         d = dict(r)
-        for k in ('reservation_ids', 'parts', 'tags', 'dedupe', 'deleted', 'concat'):
+        for k in ('reservation_ids', 'parts', 'tags', 'dedupe', 'deleted', 'concat', 'cut'):
             d[k] = json.loads(d[k])
         return d
 
@@ -406,6 +415,11 @@ class Database:
         with self.tx() as c:
             c.execute('UPDATE history SET concat = ? WHERE id = ?',
                       (json.dumps(concat, ensure_ascii=False), history_id))
+
+    def set_history_cut(self, history_id: int, cut: dict) -> None:
+        with self.tx() as c:
+            c.execute('UPDATE history SET cut = ? WHERE id = ?',
+                      (json.dumps(cut, ensure_ascii=False), history_id))
 
     def set_history_deleted(self, history_id: int, deleted: dict) -> None:
         with self.tx() as c:

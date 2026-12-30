@@ -93,6 +93,7 @@ class Rule:
     preferred_stations: list[str] = field(default_factory=list)
     priority: int = 0                                  # 複数ルールが一致したときの採用順（大きいほど優先）
     bundle_overlaps: bool = False                      # 時間が重なり同じ語に一致した放送を最長の1件に束ねる
+    keep_range: dict | None = None                     # 残す範囲（分）{start, end}。None なら全部残す（cut.py）
     enabled: bool = True
     active_from: str = ''                              # これより前に始まる放送は予約しない（空なら制限なし）
     id: int | None = None

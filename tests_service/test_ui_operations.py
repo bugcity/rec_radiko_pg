@@ -378,3 +378,58 @@ def test_upcoming_bundle_is_closed_and_toggles(usecase_ui):
     summary.click()
     assert not rows.first.is_visible()
     assert ui.take() == []
+
+
+def test_keep_range_edit_record_and_undo(tmp_path, audio, browser):  # noqa: F811
+    """残す範囲: 編集画面で設定（不正なら保存できない）→ dry-run・ルール一覧・予約予定に出る → 録音 → 履歴から元に戻す。"""
+    from .test_dedupe import build
+    svc, clock = build(tmp_path, audio)
+    rid = svc.db.rules()[0].id
+    for ui in serve_ui(svc, browser):
+        p = ui.page
+        ui.open(f'#/rules/{rid}')
+        p.wait_for_selector('text=一致する放送')
+        assert p.locator('.keep-range').count() == 0        # 範囲がなければ何も出さない
+        start, end = p.locator('input[name=keep_start]'), p.locator('input[name=keep_end]')
+        # 片方だけ・開始 >= 終了は dry-run がエラーになり、保存できない
+        for a, b in (('0.5', ''), ('0.5', '0.2')):
+            start.fill(a)
+            end.fill(b)
+            p.wait_for_selector('text=エラー')
+            ui.idle()
+            ui.button('確定して変更').click()
+            ui.idle()
+            assert ui.posts == [] and svc.get_rule(rid).keep_range is None
+        end.fill('40')
+        p.wait_for_selector('.keep-range >> text=切り出せない見込み')      # 放送は30分
+        end.fill('1')
+        p.wait_for_function("document.querySelector('.keep-range') && !document.body.innerText.includes('切り出せない見込み')")
+        assert '残す範囲 0.5分〜1分' in p.locator('.keep-range').first.inner_text()
+        p.evaluate('toasts.length = 0')
+        ui.button('確定して変更').click()
+        p.wait_for_selector('h2:text-is("ルール")')
+        assert ui.take() == [f'PUT /api/rules/{rid}'] and svc.get_rule(rid).keep_range == {'start': 0.5, 'end': 1}
+        assert '残す範囲 0.5分〜1分' in p.locator('#view .card').first.inner_text()
+        ui.open('#/upcoming')
+        assert p.locator('.keep-range').count() == 2
+        # 開き直すと設定した値が入っている。両方空にすると指定なしに戻る
+        ui.open(f'#/rules/{rid}')
+        assert (start.input_value(), end.input_value()) == ('0.5', '1')
+        clock.set('20260106223600')
+        [h] = svc.run_due()
+        ui.open('#/history')
+        assert '残す範囲 0.5分〜1分 を切り出した（1.3分 → 0.5分）' in p.locator('#view').inner_text()
+        ui.button('切り出しを元に戻す').click()
+        ui.hammer('元に戻す', '#modal-body')
+        assert ui.take() == [f'POST /api/history/{h["id"]}/undo-cut']
+        assert '切り出しを元に戻した' in p.locator('#view').inner_text()
+        assert ui.button('切り出しを元に戻す').count() == 0
+        ui.open(f'#/rules/{rid}')
+        start.fill('')
+        end.fill('')
+        p.wait_for_selector('text=一致する放送')
+        p.wait_for_function("!document.querySelector('.keep-range')")
+        ui.idle()
+        ui.button('確定して変更').click()
+        p.wait_for_selector('h2:text-is("ルール")')
+        assert svc.get_rule(rid).keep_range is None

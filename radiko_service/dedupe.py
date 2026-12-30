@@ -3,6 +3,7 @@
 同じ放送回が複数の局で別の時間帯に放送される（時差ネット）と、予約・録音は放送ごとに別になる。
 録音のあと、放送内容（先頭の音声指紋。fingerprint.py）で同じと判定したものを1つに集約する。
 
+- 比べるのは保存先にあるファイル。残す範囲のあるルールの録音は切り出した後の音声（cut.py。切り出しは集約の前に行う）。
 - 比べる相手: 録音に成功した履歴（連結の結果・連結した元は除く。concat.py）のうち、別の局で、放送開始が window_days 以内で、同じ番組
   （同じルールの録音、または連結キーが同じ番組名）のもの。集約済み・集約を取り消したものは除く。
 - 同じの判定: 指紋の判定（fingerprint.compare）が同じ かつ 録音の長さの差が max_duration_diff_seconds 以内。
@@ -345,7 +346,7 @@ class Deduper:
             return self.svc.db.history_entry(history_id)
 
     def purge(self) -> int:
-        """quarantine_days を過ぎた、重複置き場のファイル（移した重複・連結した元）を削除する（履歴には削除したことを残す）。"""
+        """quarantine_days を過ぎた、重複置き場のファイル（移した重複・連結した元・切り出し前の元）を削除する（履歴には削除したことを残す）。"""
         days = self.cfg.quarantine_days
         if days <= 0:
             return 0
@@ -367,6 +368,7 @@ class Deduper:
                     continue
                 self._delete(h, path, 'quarantine_days')
                 n += 1
+            n += self.svc.cutter.purge(before)
         return n
 
     def unchecked(self) -> list[int]:

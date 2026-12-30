@@ -1,200 +1,204 @@
-# ラジオ番組の録音支援
+# rec_radiko_pg — radiko 録音サービス
 
-このリポジトリは、rec_radiko_tsを補助するためのスクリプトです。
-番組名を元にradikoから録音開始、終了時間を取得して録音します。また、録音ファイルのタグやアートワークの設定や保存先の指定ができるため録音ファイルを使用する際に検索しやすくなります。
+radiko の番組を予約・録音する常駐サービスです。番組表の取得、ルールによる予約、録音、履歴の管理をサービスが行い、次の方法で操作できます。
+
+- **Web UI**: ブラウザ（スマホ可）から番組表を見て予約する
+- **MCP サーバー**: AI エージェントから番組の検索・予約・履歴の確認をする
+- **AI 用 skill**: AI エージェント向けの操作手順書（[skills/rec-radiko/SKILL.md](skills/rec-radiko/SKILL.md)）
+
+録音はタイムフリーで行い、[rec_radiko_ts](https://github.com/uru2/rec_radiko_ts) を呼び出します。リアルタイム録音には対応していません。
+
+cron と `radio.yaml` で動かす従来のスクリプト（`rec_radiko_pg.py`、以下「現行版」）も残しており、これまでどおり使えます。→ [現行版](#現行版cron--radioyaml)
+
+## できること
+
+| 機能 | 内容 |
+|---|---|
+| 番組表 | お気に入り局の番組表、番組名・出演者での全局検索、番組詳細からの予約 |
+| 予約 | 「この回だけ」と「毎回（ルール）」。予約予定の確認、取り消し、取り消しの戻し |
+| ルール | 番組名・出演者・説明文・局・曜日・時間帯の条件を AND / OR / NOT と正規表現で組み合わせる |
+| dry-run | ルールの追加・変更・削除を確定する前に、一致する放送、保存先、予約への影響を表示する |
+| 録音 | 続いた枠を1ファイルに連結。タグとアートワークを設定。失敗したら聴取期限まで再試行 |
+| おすすめ | 録音履歴をもとに、よく録る出演者の番組や新番組を根拠つきで提案する |
+| 録音履歴 | 成否と失敗理由、ブラウザでの再生、再録音、録音ファイルの削除 |
+| 集約 | 別の局・時間帯で録った同じ内容の録音を音声で判定し、1つにまとめる（手動も可） |
+| 連結 | 選んだ録音を開始時刻順につないで1ファイルにする |
+| 通知 | 録音の成功・失敗、番組表の取得エラーをメールまたは Slack に送る |
+
+集約・連結で不要になった元のファイルは重複置き場へ移し、既定で30日後に削除します。それまでは録音履歴から取り消せます。
 
 ## 必要なもの
 
-- [rec_radiko_ts](https://github.com/uru2/rec_radiko_ts)
-- ffmpeg
+- Python 3.12 以上と [uv](https://docs.astral.sh/uv/)
+- [rec_radiko_ts](https://github.com/uru2/rec_radiko_ts)（`rec_radiko_ts.sh` に実行権限を付けておく）
+- ffmpeg（`ffprobe` を含む）
+- curl と xmllint（rec_radiko_ts が使う。xmllint は Debian / Ubuntu では `libxml2-utils` パッケージ）
 
+エリア外の局を録音するには、radiko プレミアム（エリアフリー）のアカウントが必要です。
 
-## 使用方法
+## 起動と配置
 
-1. まず、以下のコマンドを実行して必要なパッケージをインストールする。
+### 1. インストールと設定
+
+```bash
+git clone https://github.com/uru2/rec_radiko_ts.git
+git clone https://github.com/bugcity/rec_radiko_pg.git
+cd rec_radiko_pg
+uv sync --group service
+cp service.sample.yaml service.yaml
+```
+
+サービス用の依存は `service` グループにあり、`uv sync` だけでは入りません。
+
+`service.yaml` を編集します。相対パスは `service.yaml` の置き場所を基準に解決します。全項目の説明は [service.sample.yaml](service.sample.yaml) にあります。主な項目:
+
+| 項目 | 内容 | サンプルの値 |
+|---|---|---|
+| `storage_dir` | 録音ファイルの保存先 | `./storage` |
+| `rec_radiko_ts_sh` | `rec_radiko_ts.sh` のパス | `../rec_radiko_ts/rec_radiko_ts.sh` |
+| `db_path` | 状態を保存する SQLite のファイル | `./service_data/service.db` |
+| `favorites` | 番組表に既定で表示する局（Web UI でも変更可） | `[LFR, TBS, QRR]` |
+| `station_priority` | 同じ放送が複数局にあるときの優先順 | `[LFR, TBS, QRR, FMT, FMJ]` |
+| `notify` | 通知の方法と送る条件（Web UI でも変更可） | `method: none` |
+| `server.port` | Web UI / API のポート | `8765` |
+| `server.api_token` | 設定すると API にトークンが必要になる | 空（認証なし） |
+
+認証情報は環境変数でも渡せます。両方にあれば環境変数が優先されます。
+
+| 環境変数 | 内容 |
+|---|---|
+| `RADIKO_EMAIL` / `RADIKO_PW` | radiko プレミアムのアカウント |
+| `SMTP_PASSWORD` | メール通知の SMTP パスワード |
+| `SLACK_WEBHOOK_URL` | Slack 通知の webhook URL |
+| `API_TOKEN` | `server.api_token` と同じ |
+
+`service.yaml` は `.gitignore` 済みです。認証情報をコミットしないでください。
+
+### 2. 起動
+
+```bash
+uv run python -m radiko_service -c service.yaml fetch   # 局一覧と番組表を取得
+uv run python -m radiko_service -c service.yaml serve   # スケジューラと Web UI / API を起動
+```
+
+ブラウザで `http://<host>:8765/` を開きます。
+
+`serve` のほかに `upcoming`（予約予定）、`health`（健全性）などのコマンドがあります。→ [SERVICE.md](docs/SERVICE.md#セットアップ)
+
+### 3. systemd で常駐させる
+
+ユニットの例は [deploy/rec-radiko-service.service](deploy/rec-radiko-service.service) です。`/opt/rec_radiko_pg` に置き、ユーザー `radiko` で動かす想定なので、環境に合わせて `User` とパスを書き換えてください。このユーザーには、`storage_dir` と `service_data/` への書き込み権限が必要です。
+
+```bash
+sudo cp deploy/rec-radiko-service.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rec-radiko-service
+```
+
+認証情報を環境変数で渡す場合は、`/etc/rec-radiko/env` に `RADIKO_EMAIL=...` の形で1行ずつ書きます。
+
+### 公開範囲は LAN 内のみ
+
+LAN 内での利用を前提にしています。インターネットへ公開しないでください。
+
+`server.allow_networks` にない送信元からの接続は拒否します（既定はプライベートアドレスとループバックだけを許可）。`server.api_token` が空なら、LAN 内の誰でも操作できます。
+
+## MCP サーバーと skill
+
+MCP サーバーは stdio で動き、サービスの HTTP API を呼び出します。AI エージェントを動かすマシンにもこのリポジトリを置いて `uv sync --group service` を実行し、エージェントの MCP 設定に追加します。
+
+```json
+{
+  "mcpServers": {
+    "rec-radiko": {
+      "command": "/opt/rec_radiko_pg/.venv/bin/python",
+      "args": ["-m", "radiko_service.mcp_server"],
+      "cwd": "/opt/rec_radiko_pg",
+      "env": { "RADIKO_SERVICE_URL": "http://<host>:8765" }
+    }
+  }
+}
+```
+
+`server.api_token` を設定しているときは、`env` に `API_TOKEN` も加えます。
+
+| ツール | 内容 |
+|---|---|
+| `search_programs` | 番組表を検索する |
+| `dry_run_rule` | ルールの追加・変更・削除の結果を、確定前に確認する |
+| `list_rules` | ルールの一覧 |
+| `add_rule` | ルールを追加する |
+| `update_rule` | ルールを変更する |
+| `remove_rule` | ルールを削除する |
+| `reserve_once` | この回だけ予約する |
+| `list_upcoming` | 予約予定の一覧 |
+| `cancel_reservation` | 予約を取り消す |
+| `recording_history` | 録音履歴（失敗理由を含む） |
+| `recommendations` | 録音履歴からのおすすめ |
+
+再生・再録音・集約・連結・ファイルの削除は Web UI で行います。
+
+[skills/rec-radiko/SKILL.md](skills/rec-radiko/SKILL.md) は、検索 → dry-run の提示 → 確定 → 予約予定の報告、という手順をまとめたものです。お使いのエージェントの skill として読み込ませてください。
+
+## 現行版からの移行
+
+`radio.yaml` のルールをサービスに取り込めます。移行中は現行版と並行して動かし、結果を比べてから切り替えます。並行運用中は、サービスの `storage_dir` を現行版と別の場所にしてください。
+
+1. `radio.yaml` の変換結果を確認する（何も書き込まない）。先頭に出る `key_strip_regex` と `title_replace` を `service.yaml` に写し、サービスを再起動する。
 
     ```bash
-    uv sync
+    uv run python -m radiko_service.migrate convert radio.yaml
     ```
 
-1. サンプルの設定ファイルをコピーする（コピー先の3ファイルは `.gitignore` 済み）。
+1. 取り込み結果を dry-run で確認し、問題がなければ `--apply` を付けて追加する。
 
     ```bash
-    cp config.sample.yaml config.yaml
-    cp radio.sample.yaml radio.yaml
-    cp logger.sample.yaml logger.yaml
+    uv run python -m radiko_service.migrate import radio.yaml --url http://<host>:8765
+    uv run python -m radiko_service.migrate import radio.yaml --url http://<host>:8765 --apply
     ```
 
-1. `config.yaml` ファイルを編集して、録音ファイルの保存先などを指定する。
-
-1. 録音したいラジオ番組の情報を設定する。`radio.yaml` ファイルを編集して、番組のタイトルや放送局の情報を指定する。
-
-1. 以下のコマンドを実行して、ラジオ番組を録音する。
+1. 現行版とサービスの予約予定を比べる。
 
     ```bash
-    uv run python rec_radiko_pg.py
+    uv run python -m radiko_service.migrate compare radio.yaml --url http://<host>:8765 --days 7
     ```
 
-1. 今後録音される予定の番組を表示する場合は、以下を実行する。
+1. 録音結果を比べる。
 
     ```bash
-    uv run python rec_radiko_pg.py --list-upcoming
+    uv run python -m radiko_service.migrate compare-files <現行版の保存先> <サービスの保存先> --since YYYYMMDD
     ```
 
-    表示対象日数を変更する場合:
+1. 差が説明できるものだけになったら、現行版の cron を止める。
 
-    ```bash
-    uv run python rec_radiko_pg.py --list-upcoming --list-days 14
-    ```
+`--url` を省くと `http://127.0.0.1:8765` に接続します。`server.api_token` を設定しているときは、`import` と `compare` に `--token <token>` を付けます。
 
-    連結録音になる番組は、一覧の下に連結対象の各枠が表示されます。
-    一覧タイトルと実際の保存ファイル名が異なる場合は、`-> 実際のファイル名` が表示されます。
+`radio.yaml` の `artist` は移行されず、放送ごとの出演者がタグに入ります。そのほかの違いと取り込みのやり直し（`--redo`）は [SERVICE.md の「移行と並行運用」](docs/SERVICE.md#移行と並行運用) を参照してください。
 
-1. 過去N時間以内に開始した番組のみを録音対象にする場合は `--since-hours` を指定する。
+## 現行版（cron + radio.yaml）
 
-    ```bash
-    uv run python rec_radiko_pg.py --since-hours 24
-    ```
+`radio.yaml` に書いた番組を、`rec_radiko_pg.py` の実行時にまとめて録音する版です。サービスとは独立して動きます。
 
-## 設定
+```bash
+uv sync
+cp config.sample.yaml config.yaml
+cp radio.sample.yaml radio.yaml
+cp logger.sample.yaml logger.yaml
+# config.yaml と radio.yaml を編集してから
+uv run python rec_radiko_pg.py                   # 録音する
+uv run python rec_radiko_pg.py --list-upcoming   # 録音予定を表示する
+```
 
-### config.yaml
+`config.yaml` / `radio.yaml` の設定項目とオプションの説明は [docs/CURRENT.md](docs/CURRENT.md) にあります。
 
-config.yamlはrec_radiko_pgの設定。
-このファイルに記載した内容は同名の環境変数が存在するとき、環境変数が優先される。
-プロジェクトルートに `.env` ファイルを置くことで環境変数を設定できる（`.gitignore` 済み）。
+## ドキュメント
 
-#### raikoの認証情報
-
-raikoを契約している場合は、radiko_emailとradiko_pwがrec_radiko_tsに引き渡される。不要な場合は空欄にする。
-
-- radiko_email: <<radikoのメールアドレス>>
-- radiko_pw: <<radikoのパスワード>>
-
-#### メール発信
-
-録音が成功するとメールを発信する。gmailで動作確認済み。不要な場合は空欄にする。
-
-- gmail_sender: <<gmailのメールアドレス>>
-- gmail_pw: <<gmailのパスワード>>
-- gmail_receiver: <<受信者のメールアドレス>>
-
-#### 録音ファイルを保存先
-
-録音ファイルを保存するディレクトリを指定する。
-
-- storage_dir: ./storage
-
-#### rec_radiko_ts.shの設定
-
-rec_radiko_ts.shのパスを指定します。ディレクトリを含まない場合、rec_radiko_pgと同じディレクトリにあるとみなす。
-
-- rec_radiko_ts_sh: ../rec_radiko_ts/rec_radiko_ts.sh
-
-### radio.yaml
-
-radio.yamlは、録音するラジオ番組の設定。
-
-
-#### 録音する番組を見つける設定
-
-##### 番組決め打ち
-
-- station  
-  radikoのURLに含まれるステーションのコード
-
-- radiko_title  
-  radikoの番組名
-
-- radiko_aliases
-  番組名の表記ゆれ候補をリストで指定できます。
-
-- title_match_mode
-  `prefix`(既定), `contains`, `exact`, `regex` を指定できます。
-  `radiko_title` と `radiko_aliases` の一致判定方法です。
-  - `prefix`: 番組タイトルが指定文字列で始まると一致
-  - `contains`: 番組タイトルに指定文字列が含まれると一致
-  - `exact`: 番組タイトルと指定文字列が完全一致で一致
-  - `regex`: 指定文字列を正規表現として `re.search` で一致判定
-  `regex` 以外は、全角/半角差・空白・一部記号を正規化してから比較します。
-
-- series_key
-  重複録音判定に使う同一番組キー。放送局ごとに表記が揺れる番組は同じ値を指定すると、同一番組として扱えます。
-
-- key_strip_regex
-  `series_key` と `title_key` 生成時に末尾から除去する正規表現のリストです。指定しない場合は既定値（`第?\d+回$`, `\d+時台$`, `エンディング$`）が使われます。
-  この設定は `radio.yaml` 内の先頭に近い共通ルール（例: `words_by_mode` ルール）に1回書けば有効です。
-
-- radiko_dayw  
-  番組の内、録音する曜日。曜日を無視する場合、この設定自体不要
-
-##### ワード検索
-
-- words_by_mode
-  一致方法ごとに検索ワードを分けて書きます。番組のタイトルと出演者からワードを検索し、該当すれば録音します。
-  例:
-  `words_by_mode: { exact: ["番組名A"], contains: ["出演者名B"] }`
-
-- stations  
-  検索するステーションのコードをリストで書きます。
-
-- preferred_station_by_word（任意）
-  `words_by_mode` のワードごとに優先局を指定します。優先局は同じルールの
-  `stations` に含めます。未指定のワードの動作は変わりません。
-
-  ```yaml
-  - words_by_mode:
-      contains: [三四郎]
-    stations: [LFR, OBC]
-    preferred_station_by_word:
-      三四郎: LFR
-  ```
-
-  優先局を指定しても検索対象局は絞りません。表記上の差を除いたタイトルと
-  開始・終了時刻がすべて一致する候補だけを同じ放送回として扱います。分割放送
-  は全枠のタイトル・開始・終了を比較します。優先局がなければ同じ放送回を
-  他局から選びます。別番組、時刻や分割が異なる候補、優先局の指定が競合する
-  候補は残します。同名ファイルが既にあれば局コードと開始時刻を付け、
-  既存の録音は上書きしません。
-
-- replace
-  番組のタイトルを置換するための辞書を書きます。番組のタイトルを置換したい場合に使用します。
-
-#### 録音したファイルのタグの設定
-
-各設定には、datetime.strftimeの書式が指定でき、録音開始時間を埋め込める。
-また、{artist}のようにして他の値を埋め込める。評価は2段階で行われる。
-- 第1段階: artist, album を評価（{pfm} のみ参照可）
-- 第2段階: title, filename, storage_dir を評価（{artist}, {album} を参照可）
-
-{pfm}でradikoから得られる出演者の値を参照できるが、得られないことがあり、その際は''になる。アートワークはradikoから録音都度取得して設定される。
-
-- artist  
-  アーティスト名  
-
-- album  
-  アルバム名
-
-- title  
-  曲名
-
-
-#### 録音したファイルの保存先の設定
-
-各設定には、datetime.strftimeの書式が指定でき、録音開始時間を埋め込める。
-また、{artist} {album} {title} で他の値を埋め込める。
-
-- filename  
-  ファイル名
-
-- storage_dir  
-  ディレクトリ。config.yamlのstorege_dir / radio.yamlのstorage_dir が最終のディレクトリになる。
-
-
-## その他
-
-last_record_at.yamlに番組ごとの最終録音時間を記録しており、それ以降の番組が録音対象になる。
+- [docs/SERVICE.md](docs/SERVICE.md) — サービスの詳しい使い方と動作
+- [docs/CURRENT.md](docs/CURRENT.md) — 現行版の使い方と設定項目
+- [docs/PLAN.md](docs/PLAN.md) — 発展版の計画と決定事項
+- [docs/REPORT.md](docs/REPORT.md) — 実装の経過
+- [docs/QUESTIONS.md](docs/QUESTIONS.md) — 判断に迷った点と決定の記録
 
 ## ライセンス
 
-このプロジェクトは MIT ライセンスのもとで公開されています。詳細は [LICENSE](./LICENSE) ファイルを参照してください。
+このプロジェクトは MIT ライセンスのもとで公開されています。

@@ -201,4 +201,4 @@ uv run python rec_radiko_pg.py --list-upcoming   # 録音予定を表示する
 
 ## ライセンス
 
-このプロジェクトは MIT ライセンスのもとで公開されています。
+このプロジェクトは [MIT ライセンス](LICENSE)のもとで公開されています。
